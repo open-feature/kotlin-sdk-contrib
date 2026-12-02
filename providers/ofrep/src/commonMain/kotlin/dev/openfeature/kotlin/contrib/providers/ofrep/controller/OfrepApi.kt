@@ -31,8 +31,13 @@ internal class OfrepApi(
 
     /**
      * Call the OFREP API to evaluate in bulk the flags for the given context.
+     *
+     * @param useEtag false skips `If-None-Match`, so the server can't answer 304
      */
-    internal suspend fun postBulkEvaluateFlags(context: EvaluationContext?): PostBulkEvaluationResult {
+    internal suspend fun postBulkEvaluateFlags(
+        context: EvaluationContext?,
+        useEtag: Boolean = true,
+    ): PostBulkEvaluationResult {
         val nonNullContext =
             context ?: throw OpenFeatureError.InvalidContextError("EvaluationContext is null")
         validateContext(nonNullContext)
@@ -47,8 +52,10 @@ internal class OfrepApi(
                     options.headers.forEach {
                         append(it.key, it.value)
                     }
-                    etag?.let {
-                        append(HttpHeaders.IfNoneMatch, it)
+                    if (useEtag) {
+                        etag?.let {
+                            append(HttpHeaders.IfNoneMatch, it)
+                        }
                     }
                 }
                 setBody(OfrepApiRequest(nonNullContext))

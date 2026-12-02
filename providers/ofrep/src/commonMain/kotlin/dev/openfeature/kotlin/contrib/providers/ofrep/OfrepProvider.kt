@@ -184,7 +184,8 @@ class OfrepProvider(
         this.statusFlow.emit(OpenFeatureProviderEvents.ProviderStale())
 
         try {
-            val postBulkEvaluateFlags = evaluateFlags()
+            // the etag belongs to the previous context, a 304 would keep its flags
+            val postBulkEvaluateFlags = evaluateFlags(useEtag = false)
             // we don't emit event if the evaluation is rate limited because
             // the provider is still stale
             if (postBulkEvaluateFlags != BulkEvaluationStatus.RATE_LIMITED) {
@@ -228,10 +229,13 @@ class OfrepProvider(
     }
 
     // context read inside the lock, so a queued call uses the latest one
-    private suspend fun evaluateFlags(): BulkEvaluationStatus =
-        mutex.withLock { evaluateFlagsLocked(evaluationContext) }
+    private suspend fun evaluateFlags(useEtag: Boolean = true): BulkEvaluationStatus =
+        mutex.withLock { evaluateFlagsLocked(evaluationContext, useEtag) }
 
-    private suspend fun evaluateFlagsLocked(requestContext: EvaluationContext?): BulkEvaluationStatus {
+    private suspend fun evaluateFlagsLocked(
+        requestContext: EvaluationContext?,
+        useEtag: Boolean,
+    ): BulkEvaluationStatus {
         val context = requestContext ?: ImmutableContext()
         if (this.retryAfter != null && this.retryAfter!! > Clock.System.now()) {
             return BulkEvaluationStatus.RATE_LIMITED
@@ -239,7 +243,7 @@ class OfrepProvider(
 
         try {
             val postBulkEvaluateFlags =
-                this@OfrepProvider.ofrepApi.postBulkEvaluateFlags(context)
+                this@OfrepProvider.ofrepApi.postBulkEvaluateFlags(context, useEtag)
             val ofrepEvalResp = postBulkEvaluateFlags.apiResponse
             val httpResp = postBulkEvaluateFlags.httpResponse
 
