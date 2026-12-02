@@ -13,6 +13,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import io.ktor.http.headers
 import io.ktor.http.headersOf
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 
@@ -95,3 +96,32 @@ internal fun MockRequestHandleScope.respondJson(
 
 internal val HttpRequestData.bodyText: String
     get() = (body as TextContent).text
+
+/** each connection reads a [Channel] until it's closed; [failing] urls throw, [closing] urls end at once */
+internal class FakeSse {
+    val calls = mutableListOf<String>()
+    val failing = mutableSetOf<String>()
+    val closing = mutableSetOf<String>()
+    private val channels = mutableMapOf<String, Channel<String>>()
+
+    val transport: SseTransport = { url, onOpen, onData ->
+        calls += url
+        if (url in failing) throw IllegalStateException("connection refused")
+        val channel = Channel<String>(Channel.UNLIMITED).also { channels[url] = it }
+        onOpen()
+        if (url !in closing) {
+            for (data in channel) onData(data)
+        }
+    }
+
+    fun send(
+        url: String,
+        data: String,
+    ) {
+        channels.getValue(url).trySend(data)
+    }
+
+    fun end(url: String) {
+        channels.getValue(url).close()
+    }
+}
