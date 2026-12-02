@@ -1,11 +1,16 @@
 package dev.openfeature.kotlin.contrib.providers.ofrep
 
 import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.MockEngineConfig
+import io.ktor.client.engine.mock.MockRequestHandleScope
 import io.ktor.client.engine.mock.respond
+import io.ktor.client.request.HttpRequestData
+import io.ktor.client.request.HttpResponseData
 import io.ktor.http.ContentType
 import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.TextContent
 import io.ktor.http.headers
 import io.ktor.http.headersOf
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -65,3 +70,28 @@ internal fun TestScope.mockEngineWithTwoResponses(
         }
     } as MockEngine
 }
+
+internal fun TestScope.mockEngine(handler: suspend MockRequestHandleScope.(HttpRequestData) -> HttpResponseData): MockEngine =
+    MockEngine(
+        MockEngineConfig().apply {
+            dispatcher = StandardTestDispatcher(testScheduler)
+            addHandler(handler)
+        },
+    )
+
+internal fun MockRequestHandleScope.respondJson(
+    content: String,
+    status: HttpStatusCode = HttpStatusCode.OK,
+    additionalHeaders: Headers = headersOf(),
+) = respond(
+    content = content,
+    status = status,
+    headers =
+        headers {
+            appendAll(additionalHeaders)
+            append(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+        },
+)
+
+internal val HttpRequestData.bodyText: String
+    get() = (body as TextContent).text
