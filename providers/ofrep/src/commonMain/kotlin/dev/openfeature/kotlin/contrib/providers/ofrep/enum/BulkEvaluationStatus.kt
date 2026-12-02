@@ -4,4 +4,5 @@ internal enum class BulkEvaluationStatus {
     SUCCESS_NO_CHANGE,
     SUCCESS_UPDATED,
     RATE_LIMITED,
+    CONTEXT_CHANGED,
 }

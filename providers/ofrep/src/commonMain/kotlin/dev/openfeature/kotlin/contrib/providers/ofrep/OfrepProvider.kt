@@ -26,6 +26,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.concurrent.Volatile
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
@@ -37,12 +39,16 @@ class OfrepProvider(
     private val ofrepOptions: OfrepOptions,
 ) : FeatureProvider {
     private val ofrepApi = OfrepApi(ofrepOptions)
+
+    // one bulk evaluation at a time, so an old context's response can't land after a newer one
+    private val mutex = Mutex()
     override val hooks: List<Hook<*>>
         get() = listOf()
 
     override val metadata: ProviderMetadata
         get() = OfrepProviderMetadata()
 
+    @Volatile
     private var evaluationContext: EvaluationContext? = null
 
     @Volatile
@@ -76,7 +82,7 @@ class OfrepProvider(
     override suspend fun initialize(initialContext: EvaluationContext?) {
         this.evaluationContext = initialContext
         try {
-            val bulkEvaluationStatus = evaluateFlags(initialContext ?: ImmutableContext())
+            val bulkEvaluationStatus = evaluateFlags()
             if (bulkEvaluationStatus == BulkEvaluationStatus.RATE_LIMITED) {
                 statusFlow.emit(OpenFeatureError.GeneralError("Rate limited").toProviderEvent())
             } else {
@@ -103,11 +109,13 @@ class OfrepProvider(
                 while (isActive) {
                     try {
                         delay(ofrepOptions.pollingInterval)
-                        val resp =
-                            evaluateFlags(evaluationContext!!)
+                        val resp = evaluateFlags()
 
                         when (resp) {
-                            BulkEvaluationStatus.RATE_LIMITED, BulkEvaluationStatus.SUCCESS_NO_CHANGE -> {
+                            BulkEvaluationStatus.RATE_LIMITED,
+                            BulkEvaluationStatus.SUCCESS_NO_CHANGE,
+                            BulkEvaluationStatus.CONTEXT_CHANGED,
+                            -> {
                                 // Nothing to do !
                                 //
                                 // if rate limited: the provider should already be in stale status and
@@ -115,6 +123,8 @@ class OfrepProvider(
                                 //
                                 // if no change: the provider should already be in ready status and
                                 //    we don't need to emit an event if nothing has changed
+                                //
+                                // if the context changed: onContextSet emits the events
                             }
 
                             BulkEvaluationStatus.SUCCESS_UPDATED -> {
@@ -170,11 +180,11 @@ class OfrepProvider(
         oldContext: EvaluationContext?,
         newContext: EvaluationContext,
     ) {
-        this.statusFlow.emit(OpenFeatureProviderEvents.ProviderStale())
         this.evaluationContext = newContext
+        this.statusFlow.emit(OpenFeatureProviderEvents.ProviderStale())
 
         try {
-            val postBulkEvaluateFlags = evaluateFlags(newContext)
+            val postBulkEvaluateFlags = evaluateFlags()
             // we don't emit event if the evaluation is rate limited because
             // the provider is still stale
             if (postBulkEvaluateFlags != BulkEvaluationStatus.RATE_LIMITED) {
@@ -217,11 +227,12 @@ class OfrepProvider(
         return flag.toProviderEvaluation(defaultValue)
     }
 
-    /**
-     * Evaluate the flags for the given context.
-     * It will store the flags in the in-memory cache, if any error occurs it will throw an exception.
-     */
-    private suspend fun evaluateFlags(context: EvaluationContext): BulkEvaluationStatus {
+    // context read inside the lock, so a queued call uses the latest one
+    private suspend fun evaluateFlags(): BulkEvaluationStatus =
+        mutex.withLock { evaluateFlagsLocked(evaluationContext) }
+
+    private suspend fun evaluateFlagsLocked(requestContext: EvaluationContext?): BulkEvaluationStatus {
+        val context = requestContext ?: ImmutableContext()
         if (this.retryAfter != null && this.retryAfter!! > Clock.System.now()) {
             return BulkEvaluationStatus.RATE_LIMITED
         }
@@ -247,6 +258,10 @@ class OfrepProvider(
                     ErrorCode.INVALID_CONTEXT -> throw OpenFeatureError.InvalidContextError()
                     else -> throw OpenFeatureError.GeneralError(ofrepEvalResp?.errorDetails ?: "")
                 }
+            }
+            if (evaluationContext !== requestContext) {
+                // context changed mid-request: onContextSet is queued and fetches the new one
+                return BulkEvaluationStatus.CONTEXT_CHANGED
             }
             val inMemoryCacheNew = ofrepEvalResp?.flags?.associateBy { it.key } ?: emptyMap()
             this.inMemoryCache = inMemoryCacheNew
