@@ -62,6 +62,14 @@ class OfrepProviderRefreshTest {
         }
     }
 
+    private fun TestScope.events(provider: OfrepProvider): List<OpenFeatureProviderEvents> {
+        val events = mutableListOf<OpenFeatureProviderEvents>()
+        backgroundScope.launch { provider.observe().collect { events += it } }
+        runCurrent()
+        events.clear() // drop the replayed event
+        return events
+    }
+
     private fun OfrepProvider.flag() = getStringEvaluation("flag", "default", null).value
 
     @Test
@@ -321,6 +329,68 @@ class OfrepProviderRefreshTest {
                 val event = provider.observe().first() as OpenFeatureProviderEvents.ProviderError
                 assertEquals(ErrorCode.PROVIDER_FATAL, event.eventDetails?.errorCode)
                 assertEquals(2, engine.requestHistory.size)
+            }
+        }
+
+    @Test
+    fun `should emit configuration changed when polling updates the flags`() =
+        runTest {
+            var i = 0
+            val engine = mockEngine { respondJson(payload(if (i++ == 0) "v1" else "v2")) }
+            withProvider(engine) { provider ->
+                val events = events(provider)
+                advanceTimeBy(POLLING + 1.milliseconds)
+                assertEquals("v2", provider.flag())
+                assertEquals(listOf(OpenFeatureProviderEvents.ProviderConfigurationChanged()), events.toList())
+            }
+        }
+
+    @Test
+    fun `should emit ProviderReady when a poll succeeds after a failed poll`() =
+        runTest {
+            var i = 0
+            val engine =
+                mockEngine {
+                    when (i++) {
+                        1 -> respondJson("", HttpStatusCode.InternalServerError)
+                        2 -> respondJson("", HttpStatusCode.NotModified)
+                        else -> respondJson(payload("v$i"))
+                    }
+                }
+            withProvider(engine) { provider ->
+                val events = events(provider)
+                advanceTimeBy(POLLING + 1.milliseconds)
+                assertTrue(events.last() is OpenFeatureProviderEvents.ProviderStale)
+                advanceTimeBy(POLLING)
+                assertTrue(
+                    events.last() is OpenFeatureProviderEvents.ProviderReady,
+                    "a 304 after a failure is a recovery",
+                )
+                advanceTimeBy(POLLING)
+                assertTrue(events.last() is OpenFeatureProviderEvents.ProviderConfigurationChanged)
+                assertEquals(3, events.size)
+            }
+        }
+
+    @Test
+    fun `should emit ProviderReady when a poll succeeds after a failed context change`() =
+        runTest {
+            var engineCallsForB = 0
+            val engine =
+                mockEngine { req ->
+                    if (req.bodyText.contains("user-b") && engineCallsForB++ == 0) {
+                        respondJson("", HttpStatusCode.InternalServerError)
+                    } else {
+                        respondJson(payload("v1"))
+                    }
+                }
+            withProvider(engine) { provider ->
+                assertFails { provider.onContextSet(CTX_A, CTX_B) }
+                val events = events(provider)
+                advanceTimeBy(POLLING + 1.milliseconds)
+
+                assertEquals("v1", provider.flag())
+                assertEquals(listOf<OpenFeatureProviderEvents>(OpenFeatureProviderEvents.ProviderReady()), events.toList())
             }
         }
 }
