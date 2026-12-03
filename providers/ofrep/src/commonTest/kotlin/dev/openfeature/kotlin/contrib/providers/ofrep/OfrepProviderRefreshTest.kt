@@ -4,11 +4,15 @@ package dev.openfeature.kotlin.contrib.providers.ofrep
 
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.OfrepOptions
 import dev.openfeature.kotlin.sdk.ImmutableContext
+import dev.openfeature.kotlin.sdk.events.OpenFeatureProviderEvents
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -93,6 +97,47 @@ class OfrepProviderRefreshTest {
 
                 advanceTimeBy(POLLING + 1.milliseconds)
                 assertEquals("\"etag-a\"", engine.requestHistory[2].headers[HttpHeaders.IfNoneMatch])
+            }
+        }
+
+    @Test
+    fun `should not send the old context etag after a failed context change`() =
+        runTest {
+            val engine =
+                mockEngine { req ->
+                    if (req.bodyText.contains("user-b")) {
+                        respondJson("{}", status = HttpStatusCode.InternalServerError)
+                    } else {
+                        respondJson(payload("v1"), additionalHeaders = headersOf(HttpHeaders.ETag, "\"etag-a\""))
+                    }
+                }
+            withProvider(engine) { provider ->
+                provider.onContextSet(CTX_A, CTX_B)
+                advanceTimeBy(POLLING + 1.milliseconds)
+
+                assertEquals(3, engine.requestHistory.size)
+                assertNull(engine.requestHistory[2].headers[HttpHeaders.IfNoneMatch])
+            }
+        }
+
+    @Test
+    fun `should not emit an error when a queued context change is cancelled`() =
+        runTest {
+            val engine =
+                mockEngine { req ->
+                    if (req.bodyText.contains("user-a")) delay(100.milliseconds)
+                    respondJson(payload("v1"))
+                }
+            withProvider(engine) { provider ->
+                val events = mutableListOf<OpenFeatureProviderEvents>()
+                backgroundScope.launch { provider.observe().toList(events) }
+                advanceTimeBy(POLLING + 50.milliseconds) // the poll holds the lock
+                val contextChange = launch { provider.onContextSet(CTX_A, CTX_B) }
+                runCurrent()
+                contextChange.cancel()
+                advanceTimeBy(1.minutes)
+
+                assertTrue(events.none { it is OpenFeatureProviderEvents.ProviderError }, "events: $events")
             }
         }
 }
