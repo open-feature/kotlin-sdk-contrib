@@ -90,8 +90,6 @@ class OfrepProvider(
                 statusFlow.emit(OpenFeatureProviderEvents.ProviderReady())
             }
         } catch (e: CancellationException) {
-            statusFlow.emit(e.toGeneralProviderEvent())
-            // If the coroutine was canceled, let's propagate the CancellationException
             throw e
         } catch (e: OpenFeatureError) {
             statusFlow.emit(e.toProviderEvent())
@@ -193,8 +191,6 @@ class OfrepProvider(
                 statusFlow.emit(OpenFeatureProviderEvents.ProviderReady())
             }
         } catch (e: CancellationException) {
-            // If the coroutine was canceled, let's propagate the CancellationException
-            statusFlow.emit(e.toGeneralProviderEvent())
             throw e
         } catch (e: OpenFeatureError) {
             statusFlow.emit(e.toProviderEvent())
