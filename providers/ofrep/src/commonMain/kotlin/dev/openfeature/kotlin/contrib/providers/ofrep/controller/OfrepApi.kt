@@ -20,6 +20,7 @@ import io.ktor.http.appendPathSegments
 import io.ktor.http.contentType
 import io.ktor.http.parseUrl
 import io.ktor.serialization.JsonConvertException
+import kotlin.concurrent.Volatile
 
 internal class OfrepApi(
     private val options: OfrepOptions,
@@ -27,17 +28,15 @@ internal class OfrepApi(
     private val httpClient: HttpClient = createHttpClient(options)
     private var parsedEndpoint: Url =
         parseUrl(options.endpoint) ?: throw OfrepError.InvalidOptionsError("invalid endpoint configuration: ${options.endpoint}")
-    private var etag: String? = null
+
+    // set by the caller once a response is accepted, so a dropped response can't leave its etag behind
+    @Volatile
+    internal var etag: String? = null
 
     /**
      * Call the OFREP API to evaluate in bulk the flags for the given context.
-     *
-     * @param useEtag false skips `If-None-Match`, so the server can't answer 304
      */
-    internal suspend fun postBulkEvaluateFlags(
-        context: EvaluationContext?,
-        useEtag: Boolean = true,
-    ): PostBulkEvaluationResult {
+    internal suspend fun postBulkEvaluateFlags(context: EvaluationContext?): PostBulkEvaluationResult {
         val nonNullContext =
             context ?: throw OpenFeatureError.InvalidContextError("EvaluationContext is null")
         validateContext(nonNullContext)
@@ -52,10 +51,8 @@ internal class OfrepApi(
                     options.headers.forEach {
                         append(it.key, it.value)
                     }
-                    if (useEtag) {
-                        etag?.let {
-                            append(HttpHeaders.IfNoneMatch, it)
-                        }
+                    etag?.let {
+                        append(HttpHeaders.IfNoneMatch, it)
                     }
                 }
                 setBody(OfrepApiRequest(nonNullContext))
@@ -68,7 +65,6 @@ internal class OfrepApi(
             304 -> return PostBulkEvaluationResult(null, response)
             in 200..299, 400 -> {
                 try {
-                    response.headers[HttpHeaders.ETag].let { this.etag = it }
                     val ofrepResp: OfrepApiResponse? = response.body()
                     return PostBulkEvaluationResult(ofrepResp, response)
                 } catch (e: JsonConvertException) {

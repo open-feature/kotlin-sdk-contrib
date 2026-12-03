@@ -18,6 +18,7 @@ import dev.openfeature.kotlin.sdk.events.OpenFeatureProviderEvents
 import dev.openfeature.kotlin.sdk.events.OpenFeatureProviderEvents.EventDetails
 import dev.openfeature.kotlin.sdk.exceptions.ErrorCode
 import dev.openfeature.kotlin.sdk.exceptions.OpenFeatureError
+import io.ktor.http.HttpHeaders
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -181,11 +182,11 @@ class OfrepProvider(
         newContext: EvaluationContext,
     ) {
         this.evaluationContext = newContext
+        ofrepApi.etag = null
         this.statusFlow.emit(OpenFeatureProviderEvents.ProviderStale())
 
         try {
-            // the etag belongs to the previous context, a 304 would keep its flags
-            val postBulkEvaluateFlags = evaluateFlags(useEtag = false)
+            val postBulkEvaluateFlags = evaluateFlags()
             // we don't emit event if the evaluation is rate limited because
             // the provider is still stale
             if (postBulkEvaluateFlags != BulkEvaluationStatus.RATE_LIMITED) {
@@ -204,6 +205,7 @@ class OfrepProvider(
 
     override fun shutdown() {
         pollingJob?.cancel()
+        ofrepApi.etag = null
     }
 
     private inline fun <reified T> genericEvaluation(
@@ -229,13 +231,9 @@ class OfrepProvider(
     }
 
     // context read inside the lock, so a queued call uses the latest one
-    private suspend fun evaluateFlags(useEtag: Boolean = true): BulkEvaluationStatus =
-        mutex.withLock { evaluateFlagsLocked(evaluationContext, useEtag) }
+    private suspend fun evaluateFlags(): BulkEvaluationStatus = mutex.withLock { evaluateFlagsLocked(evaluationContext) }
 
-    private suspend fun evaluateFlagsLocked(
-        requestContext: EvaluationContext?,
-        useEtag: Boolean,
-    ): BulkEvaluationStatus {
+    private suspend fun evaluateFlagsLocked(requestContext: EvaluationContext?): BulkEvaluationStatus {
         val context = requestContext ?: ImmutableContext()
         if (this.retryAfter != null && this.retryAfter!! > Clock.System.now()) {
             return BulkEvaluationStatus.RATE_LIMITED
@@ -243,7 +241,7 @@ class OfrepProvider(
 
         try {
             val postBulkEvaluateFlags =
-                this@OfrepProvider.ofrepApi.postBulkEvaluateFlags(context, useEtag)
+                this@OfrepProvider.ofrepApi.postBulkEvaluateFlags(context)
             val ofrepEvalResp = postBulkEvaluateFlags.apiResponse
             val httpResp = postBulkEvaluateFlags.httpResponse
 
@@ -269,6 +267,7 @@ class OfrepProvider(
             }
             val inMemoryCacheNew = ofrepEvalResp?.flags?.associateBy { it.key } ?: emptyMap()
             this.inMemoryCache = inMemoryCacheNew
+            ofrepApi.etag = httpResp.headers[HttpHeaders.ETag]
             return BulkEvaluationStatus.SUCCESS_UPDATED
         } catch (e: OfrepError.ApiTooManyRequestsError) {
             this.retryAfter = calculateRetryDate(e.response?.headers?.get("Retry-After") ?: "")
