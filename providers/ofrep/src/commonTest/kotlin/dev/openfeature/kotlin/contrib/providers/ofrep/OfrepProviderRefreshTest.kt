@@ -5,6 +5,7 @@ package dev.openfeature.kotlin.contrib.providers.ofrep
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.OfrepOptions
 import dev.openfeature.kotlin.sdk.ImmutableContext
 import dev.openfeature.kotlin.sdk.events.OpenFeatureProviderEvents
+import dev.openfeature.kotlin.sdk.exceptions.ErrorCode
 import dev.openfeature.kotlin.sdk.exceptions.OpenFeatureError
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.http.HttpHeaders
@@ -12,6 +13,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
@@ -289,6 +291,36 @@ class OfrepProviderRefreshTest {
                     ),
                     events.map { it::class },
                 )
+            }
+        }
+
+    @Test
+    fun `should emit fatal and stop polling on 401 at init`() =
+        runTest {
+            val engine = mockEngine { respondJson("{}", status = HttpStatusCode.Unauthorized) }
+            withProvider(engine) { provider ->
+                advanceTimeBy(POLLING * 3)
+
+                val event = provider.observe().first() as OpenFeatureProviderEvents.ProviderError
+                assertEquals(ErrorCode.PROVIDER_FATAL, event.eventDetails?.errorCode)
+                assertEquals(1, engine.requestHistory.size)
+            }
+        }
+
+    @Test
+    fun `should emit fatal and stop polling on 403 during a poll`() =
+        runTest {
+            var calls = 0
+            val engine =
+                mockEngine {
+                    if (calls++ == 0) respondJson(payload("v1")) else respondJson("{}", status = HttpStatusCode.Forbidden)
+                }
+            withProvider(engine) { provider ->
+                advanceTimeBy(POLLING * 3 + 1.milliseconds)
+
+                val event = provider.observe().first() as OpenFeatureProviderEvents.ProviderError
+                assertEquals(ErrorCode.PROVIDER_FATAL, event.eventDetails?.errorCode)
+                assertEquals(2, engine.requestHistory.size)
             }
         }
 }
