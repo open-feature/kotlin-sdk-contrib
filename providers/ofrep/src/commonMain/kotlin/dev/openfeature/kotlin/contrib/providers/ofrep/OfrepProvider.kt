@@ -102,28 +102,33 @@ class OfrepProvider(
     private fun startPolling() {
         pollingJob =
             pollingScope.launch {
+                var failed = false
+
+                // keep serving the cache
+                suspend fun markStale() {
+                    if (!failed) statusFlow.emit(OpenFeatureProviderEvents.ProviderStale())
+                    failed = true
+                }
                 while (isActive) {
                     try {
                         delay(ofrepOptions.pollingInterval)
                         val resp = evaluateFlags()
 
                         when (resp) {
-                            BulkEvaluationStatus.RATE_LIMITED,
-                            BulkEvaluationStatus.SUCCESS_NO_CHANGE,
-                            BulkEvaluationStatus.CONTEXT_CHANGED,
-                            -> {
-                                // Nothing to do !
-                                //
-                                // if rate limited: the provider should already be in stale status and
-                                //    we don't need to emit an event or call again the API
-                                //
-                                // if no change: the provider should already be in ready status and
-                                //    we don't need to emit an event if nothing has changed
-                                //
-                                // if the context changed: onContextSet emits the events
+                            BulkEvaluationStatus.RATE_LIMITED -> markStale()
+
+                            // onContextSet emits the events
+                            BulkEvaluationStatus.CONTEXT_CHANGED -> Unit
+
+                            BulkEvaluationStatus.SUCCESS_NO_CHANGE -> {
+                                if (failed) {
+                                    failed = false
+                                    statusFlow.emit(OpenFeatureProviderEvents.ProviderReady())
+                                }
                             }
 
                             BulkEvaluationStatus.SUCCESS_UPDATED -> {
+                                failed = false
                                 // TODO: we should migrate to configuration change event when it's available
                                 // in the kotlin SDK
                                 statusFlow.emit(OpenFeatureProviderEvents.ProviderReady())
@@ -132,11 +137,8 @@ class OfrepProvider(
                     } catch (e: CancellationException) {
                         // expected to happen when the provider is shut down, no need to emit an error event. The while
                         // loop will terminate gracefully.
-                    } catch (e: OfrepError.ApiTooManyRequestsError) {
-                        // in that case the provider is just stale because we were not able to
-                        statusFlow.emit(OpenFeatureProviderEvents.ProviderStale())
                     } catch (e: Throwable) {
-                        statusFlow.emit(e.toGeneralProviderEvent())
+                        markStale()
                     }
                 }
             }
@@ -278,18 +280,8 @@ class OfrepProvider(
         }
     }
 
-    private fun calculateRetryDate(retryAfter: String): Instant? {
-        if (retryAfter.isEmpty()) {
-            return null
-        }
-
-        return try {
-            // If retryAfter is a number, it represents seconds to wait.
-            val delayInSeconds = retryAfter.toInt().seconds
-            Clock.System.now() + delayInSeconds
-        } catch (e: NumberFormatException) {
-            // If retryAfter is not a number, it's an HTTP-date.
-            Instant.parse(retryAfter)
-        }
-    }
+    // seconds or an RFC 3339 date-time, per the OFREP OpenAPI spec
+    private fun calculateRetryDate(retryAfter: String): Instant? =
+        retryAfter.toIntOrNull()?.let { Clock.System.now() + it.seconds }
+            ?: runCatching { Instant.parse(retryAfter) }.getOrNull()
 }
