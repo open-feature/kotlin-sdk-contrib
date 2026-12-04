@@ -12,6 +12,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -158,6 +159,21 @@ class OfrepProviderRefreshTest {
         }
 
     @Test
+    fun `should time out a hung request`() =
+        runTest {
+            val engine =
+                mockEngine {
+                    delay(1.hours)
+                    respondJson(payload("v1"))
+                }
+            val events = mutableListOf<OpenFeatureProviderEvents>()
+            withProvider(engine) { provider ->
+                provider.observe().take(1).toList(events)
+            }
+            assertTrue(events.single() is OpenFeatureProviderEvents.ProviderError, "events: $events")
+        }
+
+    @Test
     fun `should not serve the old context flags when a context change fails`() =
         runTest {
             val engine =
@@ -194,6 +210,37 @@ class OfrepProviderRefreshTest {
         }
 
     @Test
+    fun `should emit stale on a failed poll and ready once it recovers`() =
+        runTest {
+            var calls = 0
+            val engine =
+                mockEngine {
+                    when (calls++) {
+                        0 -> respondJson(payload("v1"), additionalHeaders = headersOf(HttpHeaders.ETag, "\"etag-a\""))
+                        1 -> respondJson("{}", status = HttpStatusCode.InternalServerError)
+                        else -> respondJson("", status = HttpStatusCode.NotModified)
+                    }
+                }
+            withProvider(engine) { provider ->
+                val events = mutableListOf<OpenFeatureProviderEvents>()
+                backgroundScope.launch { provider.observe().toList(events) }
+                runCurrent()
+                advanceTimeBy(POLLING + 1.milliseconds)
+                assertEquals("v1", provider.flag())
+                advanceTimeBy(POLLING)
+
+                assertEquals(
+                    listOf(
+                        OpenFeatureProviderEvents.ProviderReady::class,
+                        OpenFeatureProviderEvents.ProviderStale::class,
+                        OpenFeatureProviderEvents.ProviderReady::class,
+                    ),
+                    events.map { it::class },
+                )
+            }
+        }
+
+    @Test
     fun `should not poll when the polling interval is zero`() =
         runTest {
             val engine = mockEngine { respondJson(payload("v1")) }
@@ -211,5 +258,37 @@ class OfrepProviderRefreshTest {
             provider.shutdown()
 
             assertEquals(1, engine.requestHistory.size)
+        }
+
+    @Test
+    fun `should emit stale once when a poll is rate limited`() =
+        runTest {
+            var calls = 0
+            val engine =
+                mockEngine {
+                    when (calls++) {
+                        0 -> respondJson(payload("v1"))
+                        1, 2 -> respondJson("{}", status = HttpStatusCode.TooManyRequests)
+                        else -> respondJson(payload("v2"))
+                    }
+                }
+            withProvider(engine) { provider ->
+                val events = mutableListOf<OpenFeatureProviderEvents>()
+                backgroundScope.launch { provider.observe().toList(events) }
+                runCurrent()
+                advanceTimeBy(POLLING * 2 + 1.milliseconds)
+                assertEquals("v1", provider.flag())
+                advanceTimeBy(POLLING)
+
+                assertEquals("v2", provider.flag())
+                assertEquals(
+                    listOf(
+                        OpenFeatureProviderEvents.ProviderReady::class,
+                        OpenFeatureProviderEvents.ProviderStale::class,
+                        OpenFeatureProviderEvents.ProviderReady::class,
+                    ),
+                    events.map { it::class },
+                )
+            }
         }
 }
