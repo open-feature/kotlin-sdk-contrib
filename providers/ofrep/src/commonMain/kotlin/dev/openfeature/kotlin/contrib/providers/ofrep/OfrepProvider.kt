@@ -28,6 +28,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.concurrent.Volatile
@@ -38,11 +40,13 @@ import kotlin.time.ExperimentalTime
 import kotlin.time.Instant
 
 private val SSE_DEBOUNCE = 50.milliseconds
+private val DEFAULT_INACTIVITY_DELAY = 120.seconds
 
 @OptIn(ExperimentalTime::class)
 class OfrepProvider internal constructor(
     private val ofrepOptions: OfrepOptions,
     sseTransport: SseTransport?,
+    private val appActivity: Flow<Boolean> = appActivity(),
 ) : FeatureProvider {
     constructor(ofrepOptions: OfrepOptions) : this(ofrepOptions, null)
 
@@ -70,6 +74,13 @@ class OfrepProvider internal constructor(
     private val pollingScope: CoroutineScope = CoroutineScope(ofrepOptions.pollingDispatcher)
     private var pollingJob: Job? = null
     private var sseConsumerJob: Job? = null
+    private var activityJob: Job? = null
+
+    @Volatile
+    private var paused = false
+
+    @Volatile
+    private var inactivityDelay = DEFAULT_INACTIVITY_DELAY
 
     private val statusFlow = MutableSharedFlow<OpenFeatureProviderEvents>(replay = 1)
 
@@ -130,6 +141,7 @@ class OfrepProvider internal constructor(
         }
         if (ofrepOptions.pollingInterval.isPositive()) startPolling()
         startSseConsumer()
+        startActivityWatcher()
     }
 
     /**
@@ -140,7 +152,7 @@ class OfrepProvider internal constructor(
             pollingScope.launch {
                 while (isActive) {
                     delay(ofrepOptions.pollingInterval)
-                    if (!sseManager.isConnected) refresh()
+                    if (!paused && !sseManager.isConnected) refresh()
                 }
             }
     }
@@ -156,9 +168,29 @@ class OfrepProvider internal constructor(
             }
     }
 
+    // ADR-0008: close the streams once the app has been inactive for the delay, refetch everything on resume
+    private fun startActivityWatcher() {
+        activityJob =
+            pollingScope.launch {
+                appActivity.distinctUntilChanged().collectLatest { active ->
+                    if (!active) {
+                        delay(inactivityDelay)
+                        paused = true
+                        sseManager.close()
+                    } else if (paused) {
+                        paused = false
+                        ofrepApi.etag = null
+                        refresh()
+                    }
+                }
+            }
+    }
+
     private fun stopUpdates() {
         pollingJob?.cancel()
         sseConsumerJob?.cancel()
+        activityJob?.cancel()
+        paused = false
         sseManager.close()
     }
 
@@ -332,7 +364,9 @@ class OfrepProvider internal constructor(
             val inMemoryCacheNew = ofrepEvalResp?.flags?.associateBy { it.key } ?: emptyMap()
             this.inMemoryCache = inMemoryCacheNew
             ofrepApi.etag = httpResp.headers[HttpHeaders.ETag]
-            sseManager.connect(ofrepEvalResp?.eventStreams.orEmpty())
+            val streams = ofrepEvalResp?.eventStreams.orEmpty()
+            inactivityDelay = streams.mapNotNull { it.inactivityDelaySec }.minOrNull()?.seconds ?: DEFAULT_INACTIVITY_DELAY
+            if (!paused) sseManager.connect(streams)
             return BulkEvaluationStatus.SUCCESS_UPDATED
         } catch (e: OfrepError.ApiTooManyRequestsError) {
             this.retryAfter = calculateRetryDate(e.response?.headers?.get("Retry-After") ?: "")
