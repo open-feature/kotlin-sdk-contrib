@@ -1,6 +1,7 @@
 package dev.openfeature.kotlin.contrib.providers.ofrep.controller
 
 import INVALID_API_RESPONSE_PAYLOAD
+import UNKNOWN_FIELDS_RESPONSE_PAYLOAD
 import VALID_API_RESPONSE_PAYLOAD
 import VALID_API_SHORT_RESPONSE_PAYLOAD
 import dev.openfeature.kotlin.contrib.providers.ofrep.FAKE_ENDPOINT
@@ -231,6 +232,22 @@ class OfrepApiTest {
             assertFailsWith<OfrepError.UnmarshallError> {
                 ofrepApi.postBulkEvaluateFlags(ctx)
             }
+        }
+
+    @Test
+    fun shouldIgnoreUnknownFieldsInResponse() =
+        runTest {
+            val mockEngine = mockEngineWithOneResponse(content = UNKNOWN_FIELDS_RESPONSE_PAYLOAD)
+            val ofrepApi = createOfrepApi(mockEngine)
+
+            val ctx = ImmutableContext(targetingKey = "68cf565d-15cd-4e8b-95a6-9399987164cd")
+            val res = ofrepApi.postBulkEvaluateFlags(ctx)
+
+            assertEquals(200, res.httpResponse.status.value)
+            assertEquals(
+                listOf("discount-banner" to Value.Boolean(true)),
+                res.apiResponse?.flags?.map { it.key to it.value },
+            )
         }
 
     @Test

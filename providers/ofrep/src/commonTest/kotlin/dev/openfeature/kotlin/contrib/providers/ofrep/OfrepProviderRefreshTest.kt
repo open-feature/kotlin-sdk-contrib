@@ -1,0 +1,326 @@
+@file:OptIn(ExperimentalCoroutinesApi::class)
+
+package dev.openfeature.kotlin.contrib.providers.ofrep
+
+import dev.openfeature.kotlin.contrib.providers.ofrep.bean.OfrepOptions
+import dev.openfeature.kotlin.sdk.ImmutableContext
+import dev.openfeature.kotlin.sdk.events.OpenFeatureProviderEvents
+import dev.openfeature.kotlin.sdk.exceptions.ErrorCode
+import dev.openfeature.kotlin.sdk.exceptions.OpenFeatureError
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.headersOf
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFails
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
+
+private val POLLING = 10.minutes
+private val CTX_A = ImmutableContext(targetingKey = "user-a")
+private val CTX_B = ImmutableContext(targetingKey = "user-b")
+
+private fun payload(value: String) = """{"flags":[{"key":"flag","value":"$value","reason":"STATIC"}]}"""
+
+class OfrepProviderRefreshTest {
+    private suspend fun TestScope.withProvider(
+        engine: MockEngine,
+        body: suspend TestScope.(OfrepProvider) -> Unit,
+    ) {
+        val provider =
+            OfrepProvider(
+                OfrepOptions(
+                    endpoint = FAKE_ENDPOINT,
+                    httpClientEngine = engine,
+                    pollingInterval = POLLING,
+                    pollingDispatcher = StandardTestDispatcher(testScheduler),
+                ),
+            )
+        try {
+            provider.initialize(CTX_A)
+            runCurrent()
+            body(provider)
+        } finally {
+            provider.shutdown()
+        }
+    }
+
+    private fun OfrepProvider.flag() = getStringEvaluation("flag", "default", null).value
+
+    @Test
+    fun `should not let an in-flight poll for the old context overwrite the new context`() =
+        runTest {
+            val engine =
+                mockEngine { req ->
+                    if (req.bodyText.contains("user-a")) {
+                        delay(100.milliseconds)
+                        respondJson(payload("for-a"))
+                    } else {
+                        respondJson(payload("for-b"))
+                    }
+                }
+            withProvider(engine) { provider ->
+                advanceTimeBy(POLLING + 50.milliseconds) // the poll for user-a is now in flight
+                provider.onContextSet(CTX_A, CTX_B)
+                advanceTimeBy(1.minutes)
+
+                assertEquals("for-b", provider.flag())
+            }
+        }
+
+    @Test
+    fun `should not send If-None-Match on context change`() =
+        runTest {
+            val engine =
+                mockEngine {
+                    respondJson(payload("v1"), additionalHeaders = headersOf(HttpHeaders.ETag, "\"etag-a\""))
+                }
+            withProvider(engine) { provider ->
+                provider.onContextSet(CTX_A, CTX_B)
+                assertEquals(2, engine.requestHistory.size)
+                assertNull(engine.requestHistory[1].headers[HttpHeaders.IfNoneMatch])
+
+                advanceTimeBy(POLLING + 1.milliseconds)
+                assertEquals("\"etag-a\"", engine.requestHistory[2].headers[HttpHeaders.IfNoneMatch])
+            }
+        }
+
+    @Test
+    fun `should not send the old context etag after a failed context change`() =
+        runTest {
+            val engine =
+                mockEngine { req ->
+                    if (req.bodyText.contains("user-b")) {
+                        respondJson("{}", status = HttpStatusCode.InternalServerError)
+                    } else {
+                        respondJson(payload("v1"), additionalHeaders = headersOf(HttpHeaders.ETag, "\"etag-a\""))
+                    }
+                }
+            withProvider(engine) { provider ->
+                assertFails { provider.onContextSet(CTX_A, CTX_B) }
+                advanceTimeBy(POLLING + 1.milliseconds)
+
+                assertEquals(3, engine.requestHistory.size)
+                assertNull(engine.requestHistory[2].headers[HttpHeaders.IfNoneMatch])
+            }
+        }
+
+    @Test
+    fun `should not emit an error when a queued context change is cancelled`() =
+        runTest {
+            val engine =
+                mockEngine { req ->
+                    if (req.bodyText.contains("user-a")) delay(100.milliseconds)
+                    respondJson(payload("v1"))
+                }
+            withProvider(engine) { provider ->
+                val events = mutableListOf<OpenFeatureProviderEvents>()
+                backgroundScope.launch { provider.observe().toList(events) }
+                advanceTimeBy(POLLING + 50.milliseconds) // a poll is in flight
+                val contextChange = launch { provider.onContextSet(CTX_A, CTX_B) }
+                runCurrent()
+                contextChange.cancel()
+                advanceTimeBy(1.minutes)
+
+                assertTrue(events.none { it is OpenFeatureProviderEvents.ProviderError }, "events: $events")
+            }
+        }
+
+    @Test
+    fun `should not let a hung poll block a context change`() =
+        runTest {
+            var calls = 0
+            val engine =
+                mockEngine { req ->
+                    if (calls++ == 1) delay(1.hours)
+                    respondJson(payload(if (req.bodyText.contains("user-a")) "for-a" else "for-b"))
+                }
+            withProvider(engine) { provider ->
+                advanceTimeBy(POLLING + 1.milliseconds) // the poll for user-a hangs
+                provider.onContextSet(CTX_A, CTX_B)
+
+                assertEquals("for-b", provider.flag())
+            }
+        }
+
+    @Test
+    fun `should time out a hung request`() =
+        runTest {
+            val engine =
+                mockEngine {
+                    delay(1.hours)
+                    respondJson(payload("v1"))
+                }
+            val events = mutableListOf<OpenFeatureProviderEvents>()
+            withProvider(engine) { provider ->
+                provider.observe().take(1).toList(events)
+            }
+            assertTrue(events.single() is OpenFeatureProviderEvents.ProviderError, "events: $events")
+        }
+
+    @Test
+    fun `should not serve the old context flags when a context change fails`() =
+        runTest {
+            val engine =
+                mockEngine { req ->
+                    if (req.bodyText.contains("user-b")) {
+                        respondJson("{}", status = HttpStatusCode.InternalServerError)
+                    } else {
+                        respondJson(payload("for-a"))
+                    }
+                }
+            withProvider(engine) { provider ->
+                assertFails { provider.onContextSet(CTX_A, CTX_B) }
+
+                assertFailsWith<OpenFeatureError.ProviderNotReadyError> { provider.flag() }
+            }
+        }
+
+    @Test
+    fun `should not serve the old context flags when a context change is rate limited`() =
+        runTest {
+            val engine =
+                mockEngine { req ->
+                    if (req.bodyText.contains("user-b")) {
+                        respondJson("{}", status = HttpStatusCode.TooManyRequests)
+                    } else {
+                        respondJson(payload("for-a"))
+                    }
+                }
+            withProvider(engine) { provider ->
+                assertFails { provider.onContextSet(CTX_A, CTX_B) }
+
+                assertFailsWith<OpenFeatureError.ProviderNotReadyError> { provider.flag() }
+            }
+        }
+
+    @Test
+    fun `should emit stale on a failed poll and ready once it recovers`() =
+        runTest {
+            var calls = 0
+            val engine =
+                mockEngine {
+                    when (calls++) {
+                        0 -> respondJson(payload("v1"), additionalHeaders = headersOf(HttpHeaders.ETag, "\"etag-a\""))
+                        1 -> respondJson("{}", status = HttpStatusCode.InternalServerError)
+                        else -> respondJson("", status = HttpStatusCode.NotModified)
+                    }
+                }
+            withProvider(engine) { provider ->
+                val events = mutableListOf<OpenFeatureProviderEvents>()
+                backgroundScope.launch { provider.observe().toList(events) }
+                runCurrent()
+                advanceTimeBy(POLLING + 1.milliseconds)
+                assertEquals("v1", provider.flag())
+                advanceTimeBy(POLLING)
+
+                assertEquals(
+                    listOf(
+                        OpenFeatureProviderEvents.ProviderReady::class,
+                        OpenFeatureProviderEvents.ProviderStale::class,
+                        OpenFeatureProviderEvents.ProviderReady::class,
+                    ),
+                    events.map { it::class },
+                )
+            }
+        }
+
+    @Test
+    fun `should not poll when the polling interval is zero`() =
+        runTest {
+            val engine = mockEngine { respondJson(payload("v1")) }
+            val provider =
+                OfrepProvider(
+                    OfrepOptions(
+                        endpoint = FAKE_ENDPOINT,
+                        httpClientEngine = engine,
+                        pollingInterval = Duration.ZERO,
+                        pollingDispatcher = StandardTestDispatcher(testScheduler),
+                    ),
+                )
+            provider.initialize(CTX_A)
+            advanceTimeBy(1.hours)
+            provider.shutdown()
+
+            assertEquals(1, engine.requestHistory.size)
+        }
+
+    @Test
+    fun `should emit stale once when a poll is rate limited`() =
+        runTest {
+            var calls = 0
+            val engine =
+                mockEngine {
+                    when (calls++) {
+                        0 -> respondJson(payload("v1"))
+                        1, 2 -> respondJson("{}", status = HttpStatusCode.TooManyRequests)
+                        else -> respondJson(payload("v2"))
+                    }
+                }
+            withProvider(engine) { provider ->
+                val events = mutableListOf<OpenFeatureProviderEvents>()
+                backgroundScope.launch { provider.observe().toList(events) }
+                runCurrent()
+                advanceTimeBy(POLLING * 2 + 1.milliseconds)
+                assertEquals("v1", provider.flag())
+                advanceTimeBy(POLLING)
+
+                assertEquals("v2", provider.flag())
+                assertEquals(
+                    listOf(
+                        OpenFeatureProviderEvents.ProviderReady::class,
+                        OpenFeatureProviderEvents.ProviderStale::class,
+                        OpenFeatureProviderEvents.ProviderReady::class,
+                    ),
+                    events.map { it::class },
+                )
+            }
+        }
+
+    @Test
+    fun `should emit fatal and stop polling on 401 at init`() =
+        runTest {
+            val engine = mockEngine { respondJson("{}", status = HttpStatusCode.Unauthorized) }
+            withProvider(engine) { provider ->
+                advanceTimeBy(POLLING * 3)
+
+                val event = provider.observe().first() as OpenFeatureProviderEvents.ProviderError
+                assertEquals(ErrorCode.PROVIDER_FATAL, event.eventDetails?.errorCode)
+                assertEquals(1, engine.requestHistory.size)
+            }
+        }
+
+    @Test
+    fun `should emit fatal and stop polling on 403 during a poll`() =
+        runTest {
+            var calls = 0
+            val engine =
+                mockEngine {
+                    if (calls++ == 0) respondJson(payload("v1")) else respondJson("{}", status = HttpStatusCode.Forbidden)
+                }
+            withProvider(engine) { provider ->
+                advanceTimeBy(POLLING * 3 + 1.milliseconds)
+
+                val event = provider.observe().first() as OpenFeatureProviderEvents.ProviderError
+                assertEquals(ErrorCode.PROVIDER_FATAL, event.eventDetails?.errorCode)
+                assertEquals(2, engine.requestHistory.size)
+            }
+        }
+}
