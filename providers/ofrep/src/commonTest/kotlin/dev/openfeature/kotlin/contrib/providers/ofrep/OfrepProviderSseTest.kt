@@ -164,13 +164,13 @@ class OfrepProviderSseTest {
                 val events = events(provider)
                 fake.send(SSE_A, refetchEvent())
                 advanceTimeBy(100.milliseconds)
-                assertTrue(events.last() is OpenFeatureProviderEvents.ProviderError)
+                assertTrue(events.last() is OpenFeatureProviderEvents.ProviderStale)
 
                 fake.send(SSE_A, refetchEvent())
                 advanceTimeBy(100.milliseconds)
                 assertEquals(3, engine.requestHistory.size)
                 assertEquals("v3", provider.flag())
-                assertTrue(events.last() is OpenFeatureProviderEvents.ProviderReady, "recovered after the error")
+                assertTrue(events.last() is OpenFeatureProviderEvents.ProviderReady, "recovered after the failure")
             }
         }
 
