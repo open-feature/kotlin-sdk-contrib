@@ -7,8 +7,13 @@ import dev.openfeature.kotlin.sdk.ImmutableContext
 import dev.openfeature.kotlin.sdk.events.OpenFeatureProviderEvents
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.request.HttpRequestData
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.headersOf
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -66,6 +71,7 @@ class OfrepProviderSseTest {
 
     private suspend fun TestScope.withProvider(
         engine: MockEngine,
+        activity: Flow<Boolean> = flowOf(true),
         body: suspend TestScope.(OfrepProvider) -> Unit,
     ) {
         val provider =
@@ -77,6 +83,7 @@ class OfrepProviderSseTest {
                     pollingDispatcher = StandardTestDispatcher(testScheduler),
                 ),
                 fake.transport,
+                activity,
             )
         try {
             provider.initialize(CTX_A)
@@ -289,6 +296,53 @@ class OfrepProviderSseTest {
                 advanceTimeBy(POLLING * 2)
                 assertEquals(1, engine.requestHistory.size)
                 assertEquals(listOf(SSE_A), fake.calls)
+            }
+        }
+
+    @Test
+    fun `should close streams and pause polling after inactivity and refetch without etag on resume`() =
+        runTest {
+            val engine =
+                mockEngine {
+                    respondJson(payload("v1", SSE_A), additionalHeaders = headersOf(HttpHeaders.ETag, "\"e1\""))
+                }
+            val activity = MutableStateFlow(true)
+            withProvider(engine, activity) { provider ->
+                assertEquals(listOf(SSE_A), fake.calls)
+                activity.value = false
+                advanceTimeBy(121.seconds)
+                fake.end(SSE_A) // a live stream would reconnect, a closed one doesn't
+                advanceTimeBy(POLLING * 2)
+                assertEquals(1, engine.requestHistory.size, "no polling while inactive")
+                assertEquals(listOf(SSE_A), fake.calls)
+
+                activity.value = true
+                runCurrent()
+                assertEquals(2, engine.requestHistory.size)
+                assertNull(engine.requestHistory[1].headers[HttpHeaders.IfNoneMatch])
+                assertNull(engine.requestHistory[1].flagConfigEtag)
+                assertEquals(listOf(SSE_A, SSE_A), fake.calls)
+            }
+        }
+
+    @Test
+    fun `should use the server inactivity delay and ignore short inactivity`() =
+        runTest {
+            val engine =
+                engine("""{"flags":[],"eventStreams":[{"type":"sse","url":"$SSE_A","inactivityDelaySec":5}]}""")
+            val activity = MutableStateFlow(true)
+            withProvider(engine, activity) { provider ->
+                activity.value = false
+                advanceTimeBy(4.seconds)
+                activity.value = true
+                runCurrent()
+                assertEquals(1, engine.requestHistory.size, "back before the delay: nothing to refetch")
+
+                activity.value = false
+                advanceTimeBy(6.seconds)
+                activity.value = true
+                runCurrent()
+                assertEquals(2, engine.requestHistory.size)
             }
         }
 }
