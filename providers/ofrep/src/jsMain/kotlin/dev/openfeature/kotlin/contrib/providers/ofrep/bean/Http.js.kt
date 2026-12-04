@@ -8,5 +8,4 @@ internal actual fun defaultHttpEngine(options: OfrepOptions): HttpClientEngine =
         // TODO: consider the following options:
         //   - options.maxIdleConnections
         //   - options.keepAliveDuration
-        //   - options.timeout
     }

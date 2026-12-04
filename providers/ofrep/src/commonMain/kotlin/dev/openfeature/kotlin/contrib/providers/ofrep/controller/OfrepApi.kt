@@ -10,6 +10,7 @@ import dev.openfeature.kotlin.sdk.EvaluationContext
 import dev.openfeature.kotlin.sdk.exceptions.OpenFeatureError
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
+import io.ktor.client.plugins.timeout
 import io.ktor.client.request.headers
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
@@ -20,6 +21,7 @@ import io.ktor.http.appendPathSegments
 import io.ktor.http.contentType
 import io.ktor.http.parseUrl
 import io.ktor.serialization.JsonConvertException
+import kotlin.concurrent.Volatile
 
 internal class OfrepApi(
     private val options: OfrepOptions,
@@ -27,7 +29,10 @@ internal class OfrepApi(
     private val httpClient: HttpClient = createHttpClient(options)
     private var parsedEndpoint: Url =
         parseUrl(options.endpoint) ?: throw OfrepError.InvalidOptionsError("invalid endpoint configuration: ${options.endpoint}")
-    private var etag: String? = null
+
+    // set by the caller once a response is accepted, so a dropped response can't leave its etag behind
+    @Volatile
+    internal var etag: String? = null
 
     /**
      * Call the OFREP API to evaluate in bulk the flags for the given context.
@@ -42,6 +47,7 @@ internal class OfrepApi(
                 url {
                     appendPathSegments("ofrep", "v1", "evaluate", "flags")
                 }
+                timeout { requestTimeoutMillis = options.timeout.inWholeMilliseconds }
                 contentType(ContentType.Application.Json)
                 headers {
                     options.headers.forEach {
@@ -61,7 +67,6 @@ internal class OfrepApi(
             304 -> return PostBulkEvaluationResult(null, response)
             in 200..299, 400 -> {
                 try {
-                    response.headers[HttpHeaders.ETag].let { this.etag = it }
                     val ofrepResp: OfrepApiResponse? = response.body()
                     return PostBulkEvaluationResult(ofrepResp, response)
                 } catch (e: JsonConvertException) {
