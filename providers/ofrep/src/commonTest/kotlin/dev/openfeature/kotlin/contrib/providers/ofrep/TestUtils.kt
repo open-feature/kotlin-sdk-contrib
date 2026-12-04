@@ -1,13 +1,19 @@
 package dev.openfeature.kotlin.contrib.providers.ofrep
 
 import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.MockEngineConfig
+import io.ktor.client.engine.mock.MockRequestHandleScope
 import io.ktor.client.engine.mock.respond
+import io.ktor.client.request.HttpRequestData
+import io.ktor.client.request.HttpResponseData
 import io.ktor.http.ContentType
 import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.TextContent
 import io.ktor.http.headers
 import io.ktor.http.headersOf
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 
@@ -64,4 +70,58 @@ internal fun TestScope.mockEngineWithTwoResponses(
             )
         }
     } as MockEngine
+}
+
+internal fun TestScope.mockEngine(handler: suspend MockRequestHandleScope.(HttpRequestData) -> HttpResponseData): MockEngine =
+    MockEngine(
+        MockEngineConfig().apply {
+            dispatcher = StandardTestDispatcher(testScheduler)
+            addHandler(handler)
+        },
+    )
+
+internal fun MockRequestHandleScope.respondJson(
+    content: String,
+    status: HttpStatusCode = HttpStatusCode.OK,
+    additionalHeaders: Headers = headersOf(),
+) = respond(
+    content = content,
+    status = status,
+    headers =
+        headers {
+            appendAll(additionalHeaders)
+            append(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+        },
+)
+
+internal val HttpRequestData.bodyText: String
+    get() = (body as TextContent).text
+
+/** each connection reads a [Channel] until it's closed; [failing] urls throw, [closing] urls end at once */
+internal class FakeSse {
+    val calls = mutableListOf<String>()
+    val failing = mutableSetOf<String>()
+    val closing = mutableSetOf<String>()
+    private val channels = mutableMapOf<String, Channel<String>>()
+
+    val transport: SseTransport = { url, onOpen, onData ->
+        calls += url
+        if (url in failing) throw IllegalStateException("connection refused")
+        val channel = Channel<String>(Channel.UNLIMITED).also { channels[url] = it }
+        onOpen()
+        if (url !in closing) {
+            for (data in channel) onData(data)
+        }
+    }
+
+    fun send(
+        url: String,
+        data: String,
+    ) {
+        channels.getValue(url).trySend(data)
+    }
+
+    fun end(url: String) {
+        channels.getValue(url).close()
+    }
 }
