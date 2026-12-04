@@ -10,6 +10,7 @@ import dev.openfeature.kotlin.sdk.EvaluationContext
 import dev.openfeature.kotlin.sdk.exceptions.OpenFeatureError
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
+import io.ktor.client.plugins.timeout
 import io.ktor.client.request.headers
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
@@ -46,6 +47,7 @@ internal class OfrepApi(
                 url {
                     appendPathSegments("ofrep", "v1", "evaluate", "flags")
                 }
+                timeout { requestTimeoutMillis = options.timeout.inWholeMilliseconds }
                 contentType(ContentType.Application.Json)
                 headers {
                     options.headers.forEach {

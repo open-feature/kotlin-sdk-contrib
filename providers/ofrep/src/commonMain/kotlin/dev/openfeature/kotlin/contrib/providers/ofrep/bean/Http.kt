@@ -2,6 +2,7 @@ package dev.openfeature.kotlin.contrib.providers.ofrep.bean
 
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.HttpClientEngine
+import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.serialization.kotlinx.json.DefaultJson
 import io.ktor.serialization.kotlinx.json.json
@@ -15,5 +16,6 @@ internal fun createHttpClient(options: OfrepOptions): HttpClient {
         install(ContentNegotiation) {
             json(Json(DefaultJson) { ignoreUnknownKeys = true })
         }
+        install(HttpTimeout)
     }
 }
