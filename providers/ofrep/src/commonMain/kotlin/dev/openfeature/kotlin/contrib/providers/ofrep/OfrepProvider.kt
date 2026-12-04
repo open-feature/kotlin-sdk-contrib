@@ -77,6 +77,8 @@ class OfrepProvider(
                 ),
         )
 
+    private fun Throwable.isUnauthorized() = this is OfrepError.ApiUnauthorizedError || this is OfrepError.ForbiddenError
+
     override suspend fun initialize(initialContext: EvaluationContext?) {
         this.evaluationContext = initialContext
         try {
@@ -91,6 +93,10 @@ class OfrepProvider(
         } catch (e: OpenFeatureError) {
             statusFlow.emit(e.toProviderEvent())
         } catch (e: Exception) {
+            if (e.isUnauthorized()) {
+                statusFlow.emit(OpenFeatureError.ProviderFatalError().toProviderEvent())
+                return
+            }
             statusFlow.emit(e.toGeneralProviderEvent())
         }
         if (ofrepOptions.pollingInterval.isPositive()) startPolling()
@@ -138,6 +144,10 @@ class OfrepProvider(
                         // expected to happen when the provider is shut down, no need to emit an error event. The while
                         // loop will terminate gracefully.
                     } catch (e: Throwable) {
+                        if (e.isUnauthorized()) {
+                            statusFlow.emit(OpenFeatureError.ProviderFatalError().toProviderEvent())
+                            return@launch
+                        }
                         markStale()
                     }
                 }
