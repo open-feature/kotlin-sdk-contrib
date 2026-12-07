@@ -12,6 +12,7 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
@@ -173,6 +174,29 @@ class OfrepProviderRefreshTest {
                 provider.observe().take(1).toList(events)
             }
             assertTrue(events.single() is OpenFeatureProviderEvents.ProviderError, "events: $events")
+        }
+
+    @Test
+    fun `should ignore a failure from an outdated context change`() =
+        runTest {
+            val engine =
+                mockEngine { req ->
+                    if (req.bodyText.contains("user-b")) {
+                        delay(100.milliseconds)
+                        respondJson("{}", status = HttpStatusCode.InternalServerError)
+                    } else {
+                        respondJson(payload("for-a"))
+                    }
+                }
+            withProvider(engine) { provider ->
+                val outdated = async { runCatching { provider.onContextSet(CTX_A, CTX_B) } }
+                runCurrent()
+                provider.onContextSet(CTX_B, CTX_A)
+                advanceTimeBy(1.minutes)
+
+                assertTrue(outdated.await().isSuccess)
+                assertEquals("for-a", provider.flag())
+            }
         }
 
     @Test

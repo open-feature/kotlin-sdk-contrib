@@ -199,6 +199,7 @@ class OfrepProvider(
                 throw e
             } catch (e: Exception) {
                 failContextChange(newContext, e)
+                return
             }
         when (status) {
             BulkEvaluationStatus.RATE_LIMITED -> failContextChange(newContext, OpenFeatureError.GeneralError("Rate limited"))
@@ -211,11 +212,11 @@ class OfrepProvider(
     private fun failContextChange(
         context: EvaluationContext,
         e: Exception,
-    ): Nothing {
-        if (evaluationContext === context) {
-            inMemoryCache = null
-            ofrepApi.etag = null
-        }
+    ) {
+        // a newer context change owns the outcome
+        if (evaluationContext !== context) return
+        inMemoryCache = null
+        ofrepApi.etag = null
         throw e
     }
 
