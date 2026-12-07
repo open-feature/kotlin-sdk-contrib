@@ -177,6 +177,64 @@ class OfrepProviderRefreshTest {
         }
 
     @Test
+    fun `should not report ready from a 304 for an outdated context`() =
+        runTest {
+            var userACalls = 0
+            val engine =
+                mockEngine { req ->
+                    if (req.bodyText.contains("user-b")) {
+                        respondJson("{}", status = HttpStatusCode.InternalServerError)
+                    } else {
+                        when (userACalls++) {
+                            0 -> respondJson(payload("v1"), additionalHeaders = headersOf(HttpHeaders.ETag, "\"etag-a\""))
+                            1 -> respondJson("{}", status = HttpStatusCode.InternalServerError)
+                            else -> {
+                                delay(100.milliseconds)
+                                respondJson("", status = HttpStatusCode.NotModified)
+                            }
+                        }
+                    }
+                }
+            withProvider(engine) { provider ->
+                advanceTimeBy(POLLING + 1.milliseconds) // poll fails: stale
+                advanceTimeBy(POLLING) // the next poll for user-a is in flight
+                assertFails { provider.onContextSet(CTX_A, CTX_B) }
+                val events = mutableListOf<OpenFeatureProviderEvents>()
+                backgroundScope.launch { provider.observe().toList(events) }
+                runCurrent()
+                events.clear() // drop the replayed event
+                advanceTimeBy(1.minutes)
+
+                assertTrue(events.none { it is OpenFeatureProviderEvents.ProviderReady }, "events: $events")
+            }
+        }
+
+    @Test
+    fun `should keep polling after a 401 for an outdated context`() =
+        runTest {
+            var userACalls = 0
+            val engine =
+                mockEngine { req ->
+                    when {
+                        req.bodyText.contains("user-b") -> respondJson(payload("for-b"))
+                        userACalls++ == 0 -> respondJson(payload("for-a"))
+                        else -> {
+                            delay(100.milliseconds)
+                            respondJson("{}", status = HttpStatusCode.Unauthorized)
+                        }
+                    }
+                }
+            withProvider(engine) { provider ->
+                advanceTimeBy(POLLING + 1.milliseconds) // the poll for user-a is in flight
+                provider.onContextSet(CTX_A, CTX_B)
+                advanceTimeBy(POLLING * 2)
+
+                assertTrue(engine.requestHistory.count { it.bodyText.contains("user-b") } > 1)
+                assertEquals("for-b", provider.flag())
+            }
+        }
+
+    @Test
     fun `should ignore a failure from an outdated context change`() =
         runTest {
             val engine =

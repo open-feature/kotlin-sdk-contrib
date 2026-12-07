@@ -198,23 +198,17 @@ class OfrepProvider(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                failContextChange(newContext, e)
-                return
+                failContextChange(e)
             }
         when (status) {
-            BulkEvaluationStatus.RATE_LIMITED -> failContextChange(newContext, OpenFeatureError.GeneralError("Rate limited"))
+            BulkEvaluationStatus.RATE_LIMITED -> failContextChange(OpenFeatureError.GeneralError("Rate limited"))
             BulkEvaluationStatus.CONTEXT_CHANGED -> Unit
             else -> statusFlow.emit(OpenFeatureProviderEvents.ProviderReady())
         }
     }
 
     // the SDK turns the exception into an error status; never serve the previous context's flags
-    private fun failContextChange(
-        context: EvaluationContext,
-        e: Exception,
-    ) {
-        // a newer context change owns the outcome
-        if (evaluationContext !== context) return
+    private fun failContextChange(e: Exception): Nothing {
         inMemoryCache = null
         ofrepApi.etag = null
         throw e
@@ -248,8 +242,22 @@ class OfrepProvider(
         return flag.toProviderEvaluation(defaultValue)
     }
 
+    // results for a superseded context are reported as CONTEXT_CHANGED, so callers ignore them
     private suspend fun evaluateFlags(): BulkEvaluationStatus {
         val requestContext = evaluationContext
+        val status =
+            try {
+                requestFlags(requestContext)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (evaluationContext !== requestContext) return BulkEvaluationStatus.CONTEXT_CHANGED
+                throw e
+            }
+        return if (evaluationContext !== requestContext) BulkEvaluationStatus.CONTEXT_CHANGED else status
+    }
+
+    private suspend fun requestFlags(requestContext: EvaluationContext?): BulkEvaluationStatus {
         val context = requestContext ?: ImmutableContext()
         if (this.retryAfter != null && this.retryAfter!! > Clock.System.now()) {
             return BulkEvaluationStatus.RATE_LIMITED
