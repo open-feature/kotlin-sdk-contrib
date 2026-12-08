@@ -22,7 +22,9 @@ import io.ktor.http.HttpHeaders
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.isActive
@@ -57,7 +59,20 @@ class OfrepProvider(
 
     private val statusFlow = MutableSharedFlow<OpenFeatureProviderEvents>(replay = 1)
 
+    // ConfigurationChanged doesn't change the SDK status, so leaving Error/Stale needs Ready
+    @Volatile
+    private var degraded = false
+
     override fun observe(): Flow<OpenFeatureProviderEvents> = statusFlow
+
+    private suspend fun emitEvent(event: OpenFeatureProviderEvents) {
+        when (event) {
+            is OpenFeatureProviderEvents.ProviderError, is OpenFeatureProviderEvents.ProviderStale -> degraded = true
+            is OpenFeatureProviderEvents.ProviderReady -> degraded = false
+            else -> {}
+        }
+        statusFlow.emit(event)
+    }
 
     private fun OpenFeatureError.toProviderEvent(): OpenFeatureProviderEvents.ProviderError =
         OpenFeatureProviderEvents.ProviderError(
@@ -84,20 +99,20 @@ class OfrepProvider(
         try {
             val bulkEvaluationStatus = evaluateFlags()
             if (bulkEvaluationStatus == BulkEvaluationStatus.RATE_LIMITED) {
-                statusFlow.emit(OpenFeatureError.GeneralError("Rate limited").toProviderEvent())
+                emitEvent(OpenFeatureError.GeneralError("Rate limited").toProviderEvent())
             } else {
-                statusFlow.emit(OpenFeatureProviderEvents.ProviderReady())
+                emitEvent(OpenFeatureProviderEvents.ProviderReady())
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: OpenFeatureError) {
-            statusFlow.emit(e.toProviderEvent())
+            emitEvent(e.toProviderEvent())
         } catch (e: Exception) {
             if (e.isUnauthorized()) {
-                statusFlow.emit(OpenFeatureError.ProviderFatalError().toProviderEvent())
+                emitEvent(OpenFeatureError.ProviderFatalError().toProviderEvent())
                 return
             }
-            statusFlow.emit(e.toGeneralProviderEvent())
+            emitEvent(e.toGeneralProviderEvent())
         }
         if (ofrepOptions.pollingInterval.isPositive()) startPolling()
     }
@@ -108,50 +123,51 @@ class OfrepProvider(
     private fun startPolling() {
         pollingJob =
             pollingScope.launch {
-                var failed = false
-
-                // keep serving the cache
-                suspend fun markStale() {
-                    if (!failed) statusFlow.emit(OpenFeatureProviderEvents.ProviderStale())
-                    failed = true
-                }
                 while (isActive) {
-                    try {
-                        delay(ofrepOptions.pollingInterval)
-                        val resp = evaluateFlags()
-
-                        when (resp) {
-                            BulkEvaluationStatus.RATE_LIMITED -> markStale()
-
-                            // onContextSet emits the events
-                            BulkEvaluationStatus.CONTEXT_CHANGED -> Unit
-
-                            BulkEvaluationStatus.SUCCESS_NO_CHANGE -> {
-                                if (failed) {
-                                    failed = false
-                                    statusFlow.emit(OpenFeatureProviderEvents.ProviderReady())
-                                }
-                            }
-
-                            BulkEvaluationStatus.SUCCESS_UPDATED -> {
-                                failed = false
-                                // TODO: we should migrate to configuration change event when it's available
-                                // in the kotlin SDK
-                                statusFlow.emit(OpenFeatureProviderEvents.ProviderReady())
-                            }
-                        }
-                    } catch (e: CancellationException) {
-                        // expected to happen when the provider is shut down, no need to emit an error event. The while
-                        // loop will terminate gracefully.
-                    } catch (e: Throwable) {
-                        if (e.isUnauthorized()) {
-                            statusFlow.emit(OpenFeatureError.ProviderFatalError().toProviderEvent())
-                            return@launch
-                        }
-                        markStale()
-                    }
+                    delay(ofrepOptions.pollingInterval)
+                    refresh()
                 }
             }
+    }
+
+    // never throws, except on cancellation
+    private suspend fun refresh() {
+        try {
+            when (evaluateFlags()) {
+                BulkEvaluationStatus.RATE_LIMITED -> markStale()
+
+                // onContextSet emits the events
+                BulkEvaluationStatus.CONTEXT_CHANGED -> {}
+
+                BulkEvaluationStatus.SUCCESS_NO_CHANGE ->
+                    if (degraded) emitEvent(OpenFeatureProviderEvents.ProviderReady())
+
+                BulkEvaluationStatus.SUCCESS_UPDATED ->
+                    emitEvent(
+                        if (degraded) {
+                            OpenFeatureProviderEvents.ProviderReady()
+                        } else {
+                            OpenFeatureProviderEvents.ProviderConfigurationChanged()
+                        },
+                    )
+            }
+        } catch (e: CancellationException) {
+            // rethrow only if we were cancelled, otherwise it's a failed request
+            currentCoroutineContext().ensureActive()
+            markStale()
+        } catch (e: Exception) {
+            if (e.isUnauthorized()) {
+                emitEvent(OpenFeatureError.ProviderFatalError().toProviderEvent())
+                pollingJob?.cancel()
+                return
+            }
+            markStale()
+        }
+    }
+
+    // keep serving the cache
+    private suspend fun markStale() {
+        if (!degraded) emitEvent(OpenFeatureProviderEvents.ProviderStale())
     }
 
     override fun getBooleanEvaluation(
@@ -190,7 +206,7 @@ class OfrepProvider(
     ) {
         this.evaluationContext = newContext
         ofrepApi.etag = null
-        this.statusFlow.emit(OpenFeatureProviderEvents.ProviderStale())
+        emitEvent(OpenFeatureProviderEvents.ProviderStale())
 
         val status =
             try {
@@ -203,7 +219,7 @@ class OfrepProvider(
         when (status) {
             BulkEvaluationStatus.RATE_LIMITED -> failContextChange(OpenFeatureError.GeneralError("Rate limited"))
             BulkEvaluationStatus.CONTEXT_CHANGED -> Unit
-            else -> statusFlow.emit(OpenFeatureProviderEvents.ProviderReady())
+            else -> emitEvent(OpenFeatureProviderEvents.ProviderReady())
         }
     }
 
@@ -211,6 +227,7 @@ class OfrepProvider(
     private fun failContextChange(e: Exception): Nothing {
         inMemoryCache = null
         ofrepApi.etag = null
+        degraded = true
         throw e
     }
 
