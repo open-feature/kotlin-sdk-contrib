@@ -12,6 +12,8 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -169,6 +171,47 @@ class SseManagerTest {
             assertFalse(manager.isConnected)
             advanceTimeBy(5.seconds)
             assertEquals(1, fake.calls.size)
+            manager.close()
+        }
+
+    @Test
+    fun `should send the last event id when reconnecting`() =
+        runTest {
+            val fake = FakeSse()
+            val manager = manager(fake)
+            manager.connect(listOf(EventStream(type = "sse", url = URL_A)))
+            runCurrent()
+            fake.send(URL_A, """{"type":"refetchEvaluation"}""", id = "evt-1")
+            fake.send(URL_A, """{"type":"refetchEvaluation"}""")
+            runCurrent()
+            fake.end(URL_A)
+            advanceTimeBy(2.seconds)
+
+            assertEquals(listOf(null, "evt-1"), fake.lastEventIds)
+            manager.close()
+        }
+
+    @Test
+    fun `should use a custom parser and read a null lastModified as absent`() =
+        runTest {
+            val fake = FakeSse()
+            val unwrap = Json { ignoreUnknownKeys = true }
+            val manager =
+                SseManager(StandardTestDispatcher(testScheduler), Url("http://localhost:1031/base/"), fake.transport) { data ->
+                    defaultSseEventParser(
+                        unwrap
+                            .parseToJsonElement(data)
+                            .jsonObject
+                            .getValue("data")
+                            .toString(),
+                    )
+                }
+            manager.connect(listOf(EventStream(type = "sse", url = URL_A)))
+            runCurrent()
+            fake.send(URL_A, """{"data":{"type":"refetchEvaluation","etag":"e9","lastModified":null}}""")
+            runCurrent()
+
+            assertEquals(RefetchMetadata("e9", null), manager.refetches.tryReceive().getOrNull())
             manager.close()
         }
 }

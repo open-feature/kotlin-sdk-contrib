@@ -48,6 +48,7 @@ internal class OfrepApi(
             context ?: throw OpenFeatureError.InvalidContextError("EvaluationContext is null")
         validateContext(nonNullContext)
 
+        val extraHeaders = options.headersFactory?.invoke().orEmpty()
         val response =
             httpClient.post(parsedEndpoint) {
                 url {
@@ -63,6 +64,7 @@ internal class OfrepApi(
                     options.headers.forEach {
                         append(it.key, it.value)
                     }
+                    extraHeaders.forEach { (name, value) -> set(name, value) }
                     etag?.let {
                         append(HttpHeaders.IfNoneMatch, it)
                     }

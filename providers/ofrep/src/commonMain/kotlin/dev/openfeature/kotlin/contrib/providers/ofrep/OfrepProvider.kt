@@ -1,5 +1,6 @@
 package dev.openfeature.kotlin.contrib.providers.ofrep
 
+import dev.openfeature.kotlin.contrib.providers.ofrep.bean.ChangeDetection
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.FlagDto
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.OfrepOptions
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.OfrepProviderMetadata
@@ -61,6 +62,7 @@ class OfrepProvider internal constructor(
             dispatcher = ofrepOptions.pollingDispatcher,
             baseUrl = ofrepApi.parsedEndpoint,
             transport = sseTransport ?: ofrepApi.httpClient.sseTransport(),
+            parser = ofrepOptions.sseEventParser ?: ::defaultSseEventParser,
         )
     override val hooks: List<Hook<*>>
         get() = listOf()
@@ -74,9 +76,14 @@ class OfrepProvider internal constructor(
     @Volatile
     private var inMemoryCache: Map<String, FlagDto>? = null
 
+    // keys added, removed or changed by the last accepted 200 response
+    @Volatile
+    private var flagsChanged: Set<String> = emptySet()
+
     // no request before this mark, for every trigger
     @Volatile
     private var retryAt: TimeMark? = null
+    private var retryJob: Job? = null
     private val pollingScope: CoroutineScope = CoroutineScope(ofrepOptions.pollingDispatcher)
     private var pollingJob: Job? = null
     private var sseConsumerJob: Job? = null
@@ -151,6 +158,7 @@ class OfrepProvider internal constructor(
             }
             emitEvent(e.toGeneralProviderEvent())
         }
+        if (ofrepOptions.changeDetection == ChangeDetection.NONE) return
         if (ofrepOptions.pollingInterval.isPositive()) startPolling()
         startSseConsumer()
         startActivityWatcher()
@@ -206,7 +214,20 @@ class OfrepProvider internal constructor(
             }
     }
 
+    // refetch once the Retry-After window ends, so a change missed while rate limited isn't lost
+    private fun scheduleRetry() {
+        val wait = -(retryAt?.elapsedNow() ?: return)
+        if (!wait.isPositive() || retryJob?.isActive == true) return
+        retryJob =
+            pollingScope.launch {
+                delay(wait)
+                retryJob = null
+                refresh()
+            }
+    }
+
     private fun stopUpdates() {
+        retryJob?.cancel()
         pollingJob?.cancel()
         sseConsumerJob?.cancel()
         activityJob?.cancel()
@@ -218,7 +239,10 @@ class OfrepProvider internal constructor(
     private suspend fun refresh(meta: RefetchMetadata? = null) {
         try {
             when (evaluateFlags(meta)) {
-                BulkEvaluationStatus.RATE_LIMITED -> markStale()
+                BulkEvaluationStatus.RATE_LIMITED -> {
+                    markStale()
+                    scheduleRetry()
+                }
 
                 // onContextSet emits the events
                 BulkEvaluationStatus.CONTEXT_CHANGED -> {}
@@ -231,7 +255,7 @@ class OfrepProvider internal constructor(
                         if (degraded) {
                             OpenFeatureProviderEvents.ProviderReady()
                         } else {
-                            OpenFeatureProviderEvents.ProviderConfigurationChanged()
+                            OpenFeatureProviderEvents.ProviderConfigurationChanged(EventDetails(flagsChanged = flagsChanged))
                         },
                     )
             }
@@ -291,6 +315,8 @@ class OfrepProvider internal constructor(
         this.evaluationContext = newContext
         ofrepApi.etag = null
         emitEvent(OpenFeatureProviderEvents.ProviderStale())
+        val sameCacheKey =
+            oldContext != null && ofrepOptions.cacheKeyGenerator(oldContext) == ofrepOptions.cacheKeyGenerator(newContext)
 
         val status =
             try {
@@ -298,20 +324,32 @@ class OfrepProvider internal constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                failContextChange(e)
+                return failContextChange(newContext, sameCacheKey, e)
             }
         when (status) {
-            BulkEvaluationStatus.RATE_LIMITED -> failContextChange(OpenFeatureError.GeneralError("Rate limited"))
+            BulkEvaluationStatus.RATE_LIMITED -> {
+                scheduleRetry()
+                failContextChange(newContext, sameCacheKey, OpenFeatureError.GeneralError("Rate limited"))
+            }
             BulkEvaluationStatus.CONTEXT_CHANGED -> Unit
             else -> emitEvent(OpenFeatureProviderEvents.ProviderReady())
         }
     }
 
-    // the SDK turns the exception into an error status; never serve the previous context's flags
-    private fun failContextChange(e: Exception): Nothing {
+    private fun failContextChange(
+        context: EvaluationContext,
+        sameCacheKey: Boolean,
+        e: Exception,
+    ) {
+        degraded = true
+        if (sameCacheKey && !e.isUnauthorized()) {
+            // SDK 0.8.0 marks the provider ready once onContextSet returns, so report stale after that
+            pollingScope.launch { if (!isOutdated(context)) statusFlow.emit(OpenFeatureProviderEvents.ProviderStale()) }
+            return
+        }
+        // the SDK turns the exception into an error status
         inMemoryCache = null
         ofrepApi.etag = null
-        degraded = true
         throw e
     }
 
@@ -396,11 +434,13 @@ class OfrepProvider internal constructor(
             }
             val flags = ofrepEvalResp?.flags ?: throw OpenFeatureError.GeneralError("No flags in OFREP bulk evaluation response")
             val inMemoryCacheNew = flags.associateBy { it.key }
+            val old = inMemoryCache.orEmpty()
+            flagsChanged = (old.keys + inMemoryCacheNew.keys).filterTo(mutableSetOf()) { old[it] != inMemoryCacheNew[it] }
             this.inMemoryCache = inMemoryCacheNew
             ofrepApi.etag = httpResp.headers[HttpHeaders.ETag]
             val streams = ofrepEvalResp?.eventStreams.orEmpty()
             inactivityDelay = streams.mapNotNull { it.inactivityDelaySec }.minOrNull()?.seconds ?: DEFAULT_INACTIVITY_DELAY
-            if (!paused) sseManager.connect(streams)
+            if (!paused && ofrepOptions.changeDetection == ChangeDetection.SSE) sseManager.connect(streams)
             return BulkEvaluationStatus.SUCCESS_UPDATED
         } catch (e: OfrepError.ApiTooManyRequestsError) {
             // a missing or invalid header keeps the current window

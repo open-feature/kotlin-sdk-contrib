@@ -1,10 +1,12 @@
 package dev.openfeature.kotlin.contrib.providers.ofrep
 
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.EventStream
+import dev.openfeature.kotlin.contrib.providers.ofrep.bean.OfrepSseEvent
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.RefetchMetadata
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.SseEvent
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.sse.sse
+import io.ktor.client.request.header
 import io.ktor.http.URLBuilder
 import io.ktor.http.Url
 import io.ktor.http.takeFrom
@@ -19,6 +21,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlin.concurrent.Volatile
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -29,15 +32,25 @@ private val MAX_BACKOFF = 60.seconds
 private val sseJson = Json { ignoreUnknownKeys = true }
 
 /** returns when the stream ends, throws when the connection fails */
-internal typealias SseTransport = suspend (url: String, onOpen: () -> Unit, onData: (String) -> Unit) -> Unit
+internal typealias SseTransport = suspend (
+    url: String,
+    lastEventId: String?,
+    onOpen: () -> Unit,
+    onEvent: (id: String?, data: String) -> Unit,
+) -> Unit
 
 // no OfrepOptions.headers: the SSE url is opaque and carries its own credentials
 internal fun HttpClient.sseTransport(): SseTransport =
-    { url, onOpen, onData ->
-        sse(url) {
+    { url, lastEventId, onOpen, onEvent ->
+        sse(url, request = { lastEventId?.let { header("Last-Event-ID", it) } }) {
             onOpen()
-            incoming.collect { event -> event.data?.let(onData) }
+            incoming.collect { event -> event.data?.let { onEvent(event.id, it) } }
         }
+    }
+
+internal fun defaultSseEventParser(data: String): OfrepSseEvent =
+    sseJson.decodeFromString<SseEvent>(data).let { event ->
+        OfrepSseEvent(event.type, event.etag, event.lastModified?.takeUnless { it is JsonNull }?.content)
     }
 
 // never log the urls, they may carry tokens
@@ -45,6 +58,7 @@ internal class SseManager(
     dispatcher: CoroutineDispatcher,
     private val baseUrl: Url,
     private val transport: SseTransport,
+    private val parser: (String) -> OfrepSseEvent? = ::defaultSseEventParser,
 ) {
     private class Connection {
         var job: Job? = null
@@ -103,18 +117,21 @@ internal class SseManager(
     ) {
         var backoff: Duration = INITIAL_BACKOFF
         var firstAttempt = true
+        var lastEventId: String? = null
         while (isActive) {
             val reconnect = !firstAttempt
             firstAttempt = false
             try {
                 transport(
                     url,
+                    lastEventId,
                     {
                         conn.connected = true
                         // pick up changes missed while disconnected
                         if (reconnect) refetches.trySend(RefetchMetadata(null, null))
                     },
-                    { data ->
+                    { id, data ->
+                        id?.let { lastEventId = it }
                         // reset only once a message arrives, so accept-then-close servers can't cause refetch storms
                         backoff = INITIAL_BACKOFF
                         onData(data)
@@ -133,11 +150,11 @@ internal class SseManager(
     private fun onData(data: String) {
         val event =
             try {
-                sseJson.decodeFromString<SseEvent>(data)
+                parser(data)
             } catch (e: Exception) {
-                return
-            }
+                null
+            } ?: return
         if (event.type != SSE_REFETCH_EVENT) return
-        refetches.trySend(RefetchMetadata(event.etag, event.lastModified?.content))
+        refetches.trySend(RefetchMetadata(event.etag, event.lastModified))
     }
 }

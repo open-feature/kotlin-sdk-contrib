@@ -2,14 +2,18 @@
 
 package dev.openfeature.kotlin.contrib.providers.ofrep
 
+import dev.openfeature.kotlin.contrib.providers.ofrep.bean.ChangeDetection
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.OfrepOptions
 import dev.openfeature.kotlin.sdk.ImmutableContext
 import dev.openfeature.kotlin.sdk.events.OpenFeatureProviderEvents
+import dev.openfeature.kotlin.sdk.events.OpenFeatureProviderEvents.EventDetails
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.request.HttpRequestData
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
+import io.ktor.http.toHttpDate
+import io.ktor.util.date.GMTDate
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -25,9 +29,11 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.ExperimentalTime
 
 private val POLLING = 10.minutes
 private const val SSE_A = "https://sse.example.com/a"
@@ -73,6 +79,7 @@ class OfrepProviderSseTest {
     private suspend fun TestScope.withProvider(
         engine: MockEngine,
         activity: Flow<Boolean> = flowOf(true),
+        changeDetection: ChangeDetection = ChangeDetection.SSE,
         body: suspend TestScope.(OfrepProvider) -> Unit,
     ) {
         val provider =
@@ -82,9 +89,11 @@ class OfrepProviderSseTest {
                     httpClientEngine = engine,
                     pollingInterval = POLLING,
                     pollingDispatcher = StandardTestDispatcher(testScheduler),
+                    changeDetection = changeDetection,
                 ),
                 fake.transport,
                 activity,
+                testScheduler.timeSource,
             )
         try {
             provider.initialize(CTX_A)
@@ -253,7 +262,10 @@ class OfrepProviderSseTest {
                 fake.send(SSE_A, refetchEvent())
                 advanceTimeBy(100.milliseconds)
                 assertEquals("v2", provider.flag())
-                assertEquals(listOf(OpenFeatureProviderEvents.ProviderConfigurationChanged()), events.toList())
+                assertEquals(
+                    listOf(OpenFeatureProviderEvents.ProviderConfigurationChanged(EventDetails(flagsChanged = setOf("flag")))),
+                    events.toList(),
+                )
             }
         }
 
@@ -393,6 +405,73 @@ class OfrepProviderSseTest {
                 assertTrue(contextChange.isCompleted)
                 assertEquals(listOf(SSE_A), fake.calls)
                 assertEquals("v1", provider.flag())
+            }
+        }
+
+    @OptIn(ExperimentalTime::class)
+    @Test
+    fun `should not request before Retry-After and refetch once it passes`() =
+        runTest {
+            val in60s = Clock.System.now().toEpochMilliseconds() + 60_000
+            val retryAfters =
+                listOf(
+                    "60",
+                    GMTDate(in60s).toHttpDate(),
+                    kotlin.time.Instant
+                        .fromEpochMilliseconds(in60s)
+                        .toString(),
+                )
+            for (retryAfter in retryAfters) {
+                var i = 0
+                val engine =
+                    mockEngine {
+                        when (i++) {
+                            1 -> respondJson("{}", HttpStatusCode.TooManyRequests, headersOf(HttpHeaders.RetryAfter, retryAfter))
+                            else -> respondJson(payload("v$i", SSE_A))
+                        }
+                    }
+                withProvider(engine) { provider ->
+                    val events = events(provider)
+                    fake.send(SSE_A, refetchEvent())
+                    advanceTimeBy(100.milliseconds)
+                    assertTrue(events.last() is OpenFeatureProviderEvents.ProviderStale, "$retryAfter: $events")
+
+                    fake.send(SSE_A, refetchEvent())
+                    advanceTimeBy(30.seconds)
+                    assertEquals(2, engine.requestHistory.size, "$retryAfter: no request inside the window")
+
+                    advanceTimeBy(31.seconds)
+                    assertEquals(3, engine.requestHistory.size, "$retryAfter: retried after the window")
+                    assertTrue(events.last() is OpenFeatureProviderEvents.ProviderReady, "$retryAfter: $events")
+                }
+            }
+        }
+
+    @Test
+    fun `should poll and ignore streams with polling change detection`() =
+        runTest {
+            val engine = engine(payload("v1", SSE_A))
+            withProvider(engine, changeDetection = ChangeDetection.POLLING) { provider ->
+                advanceTimeBy(POLLING + 1.milliseconds)
+
+                assertEquals(emptyList(), fake.calls)
+                assertEquals(2, engine.requestHistory.size)
+            }
+        }
+
+    @Test
+    fun `should not refresh in the background with no change detection`() =
+        runTest {
+            val engine = engine(payload("v1", SSE_A))
+            val activity = MutableStateFlow(true)
+            withProvider(engine, activity, ChangeDetection.NONE) { provider ->
+                activity.value = false
+                advanceTimeBy(1.seconds)
+                activity.value = true
+                advanceTimeBy(POLLING * 2)
+
+                assertEquals(emptyList(), fake.calls)
+                assertEquals(1, engine.requestHistory.size)
             }
         }
 }
