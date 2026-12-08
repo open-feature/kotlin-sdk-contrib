@@ -1,0 +1,74 @@
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: release-please-${{ github.ref }}
+  cancel-in-progress: false
+
+name: Run Release Please
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # for googleapis/release-please-action to create release commit
+      pull-requests: write # for googleapis/release-please-action to create release PR
+      issues: write # for googleapis/release-please-action to create labels
+
+    # Release-please creates a PR that tracks all changes
+    steps:
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5
+        id: release
+        with:
+          token: ${{secrets.RELEASE_PLEASE_ACTION_TOKEN}}
+    outputs:
+      paths_released: ${{ steps.release.outputs.paths_released }}
+
+  publish:
+    needs: release-please
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    if: ${{ needs.release-please.outputs.paths_released && fromJSON(needs.release-please.outputs.paths_released)[0] != null }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Configure GPG Key
+        run: |
+          echo -n "$GPG_SIGNING_KEY" | gpg --import
+          gpg --pinentry-mode=loopback --export-secret-key 08C5EC5C > ~/.gnupg/secring.gpg
+        env:
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+
+      - name: Add signing secrets to gradle.properties
+        run: |
+          mkdir -p ~/.gradle/
+          echo "signing.keyId=08C5EC5C" >> ~/.gradle/gradle.properties
+          echo "signing.secretKeyRingFile=$HOME/.gnupg/secring.gpg" >> ~/.gradle/gradle.properties
+          echo "signing.password=$GPG_SIGNING_KEY_PASSWORD" >> ~/.gradle/gradle.properties
+        env:
+          GPG_SIGNING_KEY_PASSWORD: ${{ secrets.GPG_SIGNING_KEY_PASSWORD }}
+
+      - name: Set up JDK
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: '22'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
+
+      # publish only the released providers, e.g. ["providers/ofrep"] -> :providers:ofrep:publishToSonatype
+      - name: Publish to Sonatype
+        env:
+          PATHS_RELEASED: ${{ needs.release-please.outputs.paths_released }}
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
+        run: |
+          tasks=$(echo "$PATHS_RELEASED" | jq -r '.[] | ":" + gsub("/"; ":") + ":publishToSonatype"')
+          ./gradlew $tasks closeAndReleaseSonatypeStagingRepository --no-daemon --stacktrace
+
+      - name: Clean up signing secrets
+        if: always()
+        run: rm -f ~/.gradle/gradle.properties
