@@ -494,4 +494,43 @@ class OfrepProviderRefreshTest {
 
             assertEquals(1, engine.requestHistory.size)
         }
+
+    @Test
+    fun `should run one polling loop after initializing twice`() =
+        runTest {
+            val engine = mockEngine { respondJson(payload("v1")) }
+            withProvider(engine) { provider ->
+                provider.initialize(CTX_A)
+                advanceTimeBy(POLLING + 1.milliseconds)
+
+                assertEquals(3, engine.requestHistory.size)
+            }
+        }
+
+    @Test
+    fun `should keep the cache when a 200 response has no flags`() =
+        runTest {
+            var i = 0
+            val engine = mockEngine { respondJson(if (i++ == 0) payload("v1") else "{}") }
+            withProvider(engine) { provider ->
+                val events = events(provider)
+                advanceTimeBy(POLLING + 1.milliseconds)
+
+                assertEquals("v1", provider.flag())
+                assertEquals(listOf<OpenFeatureProviderEvents>(OpenFeatureProviderEvents.ProviderStale()), events.toList())
+            }
+        }
+
+    @Test
+    fun `should read an unknown flag error code as a general error`() =
+        runTest {
+            val engine =
+                mockEngine {
+                    respondJson("""{"flags":[{"key":"flag","value":"v1"},{"key":"broken","errorCode":"BRAND_NEW_CODE"}]}""")
+                }
+            withProvider(engine) { provider ->
+                assertEquals("v1", provider.flag())
+                assertFailsWith<OpenFeatureError.GeneralError> { provider.getStringEvaluation("broken", "d", null) }
+            }
+        }
 }

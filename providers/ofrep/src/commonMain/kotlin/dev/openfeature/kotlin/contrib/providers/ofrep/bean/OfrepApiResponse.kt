@@ -2,6 +2,7 @@
 
 package dev.openfeature.kotlin.contrib.providers.ofrep.bean
 
+import dev.openfeature.kotlin.contrib.providers.ofrep.serialization.ErrorCodeSerializer
 import dev.openfeature.kotlin.contrib.providers.ofrep.serialization.EvaluationMetadataSerializer
 import dev.openfeature.kotlin.contrib.providers.ofrep.serialization.ValueSerializer
 import dev.openfeature.kotlin.sdk.EvaluationMetadata
@@ -17,6 +18,7 @@ import kotlin.time.Instant
 @Serializable
 internal data class OfrepApiResponse(
     val flags: List<FlagDto>? = null,
+    @Serializable(with = ErrorCodeSerializer::class)
     val errorCode: ErrorCode? = null,
     val errorDetails: String? = null,
     val eventStreams: List<EventStream>? = null,
@@ -56,6 +58,7 @@ internal data class FlagDto(
     val key: String,
     val reason: String? = null,
     val variant: String? = null,
+    @Serializable(with = ErrorCodeSerializer::class)
     val errorCode: ErrorCode? = null,
     val errorDetails: String? = null,
     @Serializable(with = EvaluationMetadataSerializer::class)

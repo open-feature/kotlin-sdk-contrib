@@ -11,6 +11,7 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
@@ -368,6 +369,30 @@ class OfrepProviderSseTest {
 
                 assertEquals(2, engine.requestHistory.size)
                 assertEquals("\"e1\"", engine.requestHistory[1].headers[HttpHeaders.IfNoneMatch])
+            }
+        }
+
+    @Test
+    fun `should not reconnect when a context change finishes after shutdown`() =
+        runTest {
+            val engine =
+                mockEngine { req ->
+                    if (req.bodyText.contains("user-b")) {
+                        delay(100.milliseconds)
+                        respondJson(payload("v2", SSE_B))
+                    } else {
+                        respondJson(payload("v1", SSE_A))
+                    }
+                }
+            withProvider(engine) { provider ->
+                val contextChange = backgroundScope.launch { provider.onContextSet(CTX_A, CTX_B) }
+                runCurrent()
+                provider.shutdown()
+                advanceTimeBy(1.minutes)
+
+                assertTrue(contextChange.isCompleted)
+                assertEquals(listOf(SSE_A), fake.calls)
+                assertEquals("v1", provider.flag())
             }
         }
 }

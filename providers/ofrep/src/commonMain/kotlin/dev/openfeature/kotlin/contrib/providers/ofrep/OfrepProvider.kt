@@ -20,6 +20,7 @@ import dev.openfeature.kotlin.sdk.events.OpenFeatureProviderEvents.EventDetails
 import dev.openfeature.kotlin.sdk.exceptions.ErrorCode
 import dev.openfeature.kotlin.sdk.exceptions.OpenFeatureError
 import io.ktor.http.HttpHeaders
+import io.ktor.http.fromHttpToGmtDate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -34,10 +35,13 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.concurrent.Volatile
 import kotlin.time.Clock
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.ExperimentalTime
 import kotlin.time.Instant
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 private val SSE_DEBOUNCE = 50.milliseconds
 private val DEFAULT_INACTIVITY_DELAY = 120.seconds
@@ -47,6 +51,7 @@ class OfrepProvider internal constructor(
     private val ofrepOptions: OfrepOptions,
     sseTransport: SseTransport?,
     private val appActivity: Flow<Boolean> = appActivity(),
+    private val timeSource: TimeSource = TimeSource.Monotonic,
 ) : FeatureProvider {
     constructor(ofrepOptions: OfrepOptions) : this(ofrepOptions, null)
 
@@ -69,8 +74,9 @@ class OfrepProvider internal constructor(
     @Volatile
     private var inMemoryCache: Map<String, FlagDto>? = null
 
+    // no request before this mark, for every trigger
     @Volatile
-    private var retryAfter: Instant? = null
+    private var retryAt: TimeMark? = null
     private val pollingScope: CoroutineScope = CoroutineScope(ofrepOptions.pollingDispatcher)
     private var pollingJob: Job? = null
     private var sseConsumerJob: Job? = null
@@ -78,6 +84,10 @@ class OfrepProvider internal constructor(
 
     @Volatile
     private var paused = false
+
+    // set by shutdown, so a context change still in flight can't write the cache or reconnect
+    @Volatile
+    private var closed = false
 
     @Volatile
     private var inactivityDelay = DEFAULT_INACTIVITY_DELAY
@@ -120,6 +130,8 @@ class OfrepProvider internal constructor(
     private fun Throwable.isUnauthorized() = this is OfrepError.ApiUnauthorizedError || this is OfrepError.ForbiddenError
 
     override suspend fun initialize(initialContext: EvaluationContext?) {
+        stopUpdates()
+        closed = false
         this.evaluationContext = initialContext
         try {
             val bulkEvaluationStatus = evaluateFlags()
@@ -304,6 +316,7 @@ class OfrepProvider internal constructor(
     }
 
     override fun shutdown() {
+        closed = true
         stopUpdates()
         ofrepApi.etag = null
     }
@@ -340,20 +353,20 @@ class OfrepProvider internal constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (evaluationContext !== requestContext) return BulkEvaluationStatus.CONTEXT_CHANGED
+                if (isOutdated(requestContext)) return BulkEvaluationStatus.CONTEXT_CHANGED
                 throw e
             }
-        return if (evaluationContext !== requestContext) BulkEvaluationStatus.CONTEXT_CHANGED else status
+        return if (isOutdated(requestContext)) BulkEvaluationStatus.CONTEXT_CHANGED else status
     }
+
+    private fun isOutdated(requestContext: EvaluationContext?) = closed || evaluationContext !== requestContext
 
     private suspend fun requestFlags(
         requestContext: EvaluationContext?,
         refetch: RefetchMetadata?,
     ): BulkEvaluationStatus {
         val context = requestContext ?: ImmutableContext()
-        if (this.retryAfter != null && this.retryAfter!! > Clock.System.now()) {
-            return BulkEvaluationStatus.RATE_LIMITED
-        }
+        if (retryAt?.hasNotPassedNow() == true) return BulkEvaluationStatus.RATE_LIMITED
 
         try {
             val postBulkEvaluateFlags =
@@ -377,11 +390,12 @@ class OfrepProvider internal constructor(
                     else -> throw OpenFeatureError.GeneralError(ofrepEvalResp?.errorDetails ?: "")
                 }
             }
-            if (evaluationContext !== requestContext) {
+            if (isOutdated(requestContext)) {
                 // context changed mid-request: the onContextSet for the new one applies its own response
                 return BulkEvaluationStatus.CONTEXT_CHANGED
             }
-            val inMemoryCacheNew = ofrepEvalResp?.flags?.associateBy { it.key } ?: emptyMap()
+            val flags = ofrepEvalResp?.flags ?: throw OpenFeatureError.GeneralError("No flags in OFREP bulk evaluation response")
+            val inMemoryCacheNew = flags.associateBy { it.key }
             this.inMemoryCache = inMemoryCacheNew
             ofrepApi.etag = httpResp.headers[HttpHeaders.ETag]
             val streams = ofrepEvalResp?.eventStreams.orEmpty()
@@ -389,13 +403,19 @@ class OfrepProvider internal constructor(
             if (!paused) sseManager.connect(streams)
             return BulkEvaluationStatus.SUCCESS_UPDATED
         } catch (e: OfrepError.ApiTooManyRequestsError) {
-            this.retryAfter = calculateRetryDate(e.response?.headers?.get("Retry-After") ?: "")
+            // a missing or invalid header keeps the current window
+            retryDelay(e.response?.headers?.get(HttpHeaders.RetryAfter))?.let { retryAt = timeSource.markNow() + it }
             return BulkEvaluationStatus.RATE_LIMITED
         }
     }
 
-    // seconds or an RFC 3339 date-time, per the OFREP OpenAPI spec
-    private fun calculateRetryDate(retryAfter: String): Instant? =
-        retryAfter.toIntOrNull()?.let { Clock.System.now() + it.seconds }
-            ?: runCatching { Instant.parse(retryAfter) }.getOrNull()
+    // seconds or an RFC 3339 date-time (OFREP OpenAPI), or an HTTP-date (RFC 9110)
+    private fun retryDelay(retryAfter: String?): Duration? {
+        val value = retryAfter?.trim() ?: return null
+        value.toLongOrNull()?.let { return it.seconds }
+        val date =
+            runCatching { Instant.parse(value) }.getOrNull()
+                ?: runCatching { Instant.fromEpochMilliseconds(value.fromHttpToGmtDate().timestamp) }.getOrNull()
+        return date?.let { it - Clock.System.now() }
+    }
 }
