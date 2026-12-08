@@ -168,19 +168,27 @@ class OfrepProvider internal constructor(
             }
     }
 
-    // ADR-0008: close the streams once the app has been inactive for the delay, refetch everything on resume
+    // ADR-0010: refetch on return to the foreground unless a stream is still connected
+    // ADR-0008: close the streams once the app has been inactive for the delay, then refetch without the etag
     private fun startActivityWatcher() {
         activityJob =
             pollingScope.launch {
+                var backgrounded = false
                 appActivity.distinctUntilChanged().collectLatest { active ->
                     if (!active) {
+                        backgrounded = true
                         delay(inactivityDelay)
                         paused = true
                         sseManager.close()
-                    } else if (paused) {
-                        paused = false
-                        ofrepApi.etag = null
-                        refresh()
+                    } else if (backgrounded) {
+                        backgrounded = false
+                        if (paused) {
+                            paused = false
+                            ofrepApi.etag = null
+                            refresh()
+                        } else if (!sseManager.isConnected) {
+                            refresh()
+                        }
                     }
                 }
             }

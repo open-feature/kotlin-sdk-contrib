@@ -6,7 +6,6 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.hours
-import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 data class OfrepOptions(
@@ -40,10 +39,10 @@ data class OfrepOptions(
      */
     val headers: Map<String, String> = emptyMap(),
     /**
-     * Polling interval to refresh the flags
-     * Default: `5.minutes`
+     * Polling interval to refresh the flags, `Duration.ZERO` disables polling ([OFREP ADR-0010](https://github.com/open-feature/protocol/blob/main/service/adrs/0010-disable-default-polling-for-static-context-providers.md))
+     * Default: `Duration.ZERO`
      */
-    val pollingInterval: Duration = 5.minutes,
+    val pollingInterval: Duration = Duration.ZERO,
     /**
      * Overrides the [HttpClientEngine] that is used to create the [HttpClient] for making HTTP
      * requests.

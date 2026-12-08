@@ -475,4 +475,23 @@ class OfrepProviderRefreshTest {
                 assertEquals(listOf<OpenFeatureProviderEvents>(OpenFeatureProviderEvents.ProviderReady()), events.toList())
             }
         }
+
+    @Test
+    fun `should not poll by default`() =
+        runTest {
+            val engine = mockEngine { respondJson(payload("v1")) }
+            val provider =
+                OfrepProvider(
+                    OfrepOptions(
+                        endpoint = FAKE_ENDPOINT,
+                        httpClientEngine = engine,
+                        pollingDispatcher = StandardTestDispatcher(testScheduler),
+                    ),
+                )
+            provider.initialize(CTX_A)
+            advanceTimeBy(1.hours)
+            provider.shutdown()
+
+            assertEquals(1, engine.requestHistory.size)
+        }
 }

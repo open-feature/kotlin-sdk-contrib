@@ -326,23 +326,48 @@ class OfrepProviderSseTest {
         }
 
     @Test
-    fun `should use the server inactivity delay and ignore short inactivity`() =
+    fun `should not refetch on foreground while connected and refetch without etag after the server inactivity delay`() =
         runTest {
             val engine =
-                engine("""{"flags":[],"eventStreams":[{"type":"sse","url":"$SSE_A","inactivityDelaySec":5}]}""")
+                mockEngine {
+                    respondJson(
+                        """{"flags":[],"eventStreams":[{"type":"sse","url":"$SSE_A","inactivityDelaySec":5}]}""",
+                        additionalHeaders = headersOf(HttpHeaders.ETag, "\"e1\""),
+                    )
+                }
             val activity = MutableStateFlow(true)
             withProvider(engine, activity) { provider ->
                 activity.value = false
                 advanceTimeBy(4.seconds)
                 activity.value = true
                 runCurrent()
-                assertEquals(1, engine.requestHistory.size, "back before the delay: nothing to refetch")
+                assertEquals(1, engine.requestHistory.size, "the stream is still connected")
+                assertEquals(listOf(SSE_A), fake.calls)
 
                 activity.value = false
                 advanceTimeBy(6.seconds)
                 activity.value = true
                 runCurrent()
                 assertEquals(2, engine.requestHistory.size)
+                assertNull(engine.requestHistory[1].headers[HttpHeaders.IfNoneMatch])
+                assertEquals(listOf(SSE_A, SSE_A), fake.calls)
+            }
+        }
+
+    @Test
+    fun `should refetch with the etag on foreground without streams`() =
+        runTest {
+            val engine =
+                mockEngine { respondJson(payload("v1"), additionalHeaders = headersOf(HttpHeaders.ETag, "\"e1\"")) }
+            val activity = MutableStateFlow(true)
+            withProvider(engine, activity) { provider ->
+                activity.value = false
+                advanceTimeBy(1.seconds)
+                activity.value = true
+                runCurrent()
+
+                assertEquals(2, engine.requestHistory.size)
+                assertEquals("\"e1\"", engine.requestHistory[1].headers[HttpHeaders.IfNoneMatch])
             }
         }
 }
