@@ -3,6 +3,7 @@ package dev.openfeature.kotlin.contrib.providers.ofrep
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.FlagDto
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.OfrepOptions
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.OfrepProviderMetadata
+import dev.openfeature.kotlin.contrib.providers.ofrep.bean.RefetchMetadata
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.toProviderEvaluation
 import dev.openfeature.kotlin.contrib.providers.ofrep.controller.OfrepApi
 import dev.openfeature.kotlin.contrib.providers.ofrep.enum.BulkEvaluationStatus
@@ -27,19 +28,35 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.concurrent.Volatile
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.ExperimentalTime
 import kotlin.time.Instant
 
+private val SSE_DEBOUNCE = 50.milliseconds
+private val DEFAULT_INACTIVITY_DELAY = 120.seconds
+
 @OptIn(ExperimentalTime::class)
-class OfrepProvider(
+class OfrepProvider internal constructor(
     private val ofrepOptions: OfrepOptions,
+    sseTransport: SseTransport?,
+    private val appActivity: Flow<Boolean> = appActivity(),
 ) : FeatureProvider {
+    constructor(ofrepOptions: OfrepOptions) : this(ofrepOptions, null)
+
     private val ofrepApi = OfrepApi(ofrepOptions)
+    private val sseManager =
+        SseManager(
+            dispatcher = ofrepOptions.pollingDispatcher,
+            baseUrl = ofrepApi.parsedEndpoint,
+            transport = sseTransport ?: ofrepApi.httpClient.sseTransport(),
+        )
     override val hooks: List<Hook<*>>
         get() = listOf()
 
@@ -56,6 +73,14 @@ class OfrepProvider(
     private var retryAfter: Instant? = null
     private val pollingScope: CoroutineScope = CoroutineScope(ofrepOptions.pollingDispatcher)
     private var pollingJob: Job? = null
+    private var sseConsumerJob: Job? = null
+    private var activityJob: Job? = null
+
+    @Volatile
+    private var paused = false
+
+    @Volatile
+    private var inactivityDelay = DEFAULT_INACTIVITY_DELAY
 
     private val statusFlow = MutableSharedFlow<OpenFeatureProviderEvents>(replay = 1)
 
@@ -115,6 +140,8 @@ class OfrepProvider(
             emitEvent(e.toGeneralProviderEvent())
         }
         if (ofrepOptions.pollingInterval.isPositive()) startPolling()
+        startSseConsumer()
+        startActivityWatcher()
     }
 
     /**
@@ -125,15 +152,52 @@ class OfrepProvider(
             pollingScope.launch {
                 while (isActive) {
                     delay(ofrepOptions.pollingInterval)
-                    refresh()
+                    if (!paused && !sseManager.isConnected) refresh()
                 }
             }
     }
 
+    private fun startSseConsumer() {
+        sseConsumerJob =
+            pollingScope.launch {
+                for (meta in sseManager.refetches) {
+                    // coalesce a burst of events into one request with the newest metadata
+                    delay(SSE_DEBOUNCE)
+                    refresh(sseManager.refetches.tryReceive().getOrNull() ?: meta)
+                }
+            }
+    }
+
+    // ADR-0008: close the streams once the app has been inactive for the delay, refetch everything on resume
+    private fun startActivityWatcher() {
+        activityJob =
+            pollingScope.launch {
+                appActivity.distinctUntilChanged().collectLatest { active ->
+                    if (!active) {
+                        delay(inactivityDelay)
+                        paused = true
+                        sseManager.close()
+                    } else if (paused) {
+                        paused = false
+                        ofrepApi.etag = null
+                        refresh()
+                    }
+                }
+            }
+    }
+
+    private fun stopUpdates() {
+        pollingJob?.cancel()
+        sseConsumerJob?.cancel()
+        activityJob?.cancel()
+        paused = false
+        sseManager.close()
+    }
+
     // never throws, except on cancellation
-    private suspend fun refresh() {
+    private suspend fun refresh(meta: RefetchMetadata? = null) {
         try {
-            when (evaluateFlags()) {
+            when (evaluateFlags(meta)) {
                 BulkEvaluationStatus.RATE_LIMITED -> markStale()
 
                 // onContextSet emits the events
@@ -158,7 +222,7 @@ class OfrepProvider(
         } catch (e: Exception) {
             if (e.isUnauthorized()) {
                 emitEvent(OpenFeatureError.ProviderFatalError().toProviderEvent())
-                pollingJob?.cancel()
+                stopUpdates()
                 return
             }
             markStale()
@@ -232,7 +296,7 @@ class OfrepProvider(
     }
 
     override fun shutdown() {
-        pollingJob?.cancel()
+        stopUpdates()
         ofrepApi.etag = null
     }
 
@@ -260,11 +324,11 @@ class OfrepProvider(
     }
 
     // results for a superseded context are reported as CONTEXT_CHANGED, so callers ignore them
-    private suspend fun evaluateFlags(): BulkEvaluationStatus {
+    private suspend fun evaluateFlags(refetch: RefetchMetadata? = null): BulkEvaluationStatus {
         val requestContext = evaluationContext
         val status =
             try {
-                requestFlags(requestContext)
+                requestFlags(requestContext, refetch)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -274,7 +338,10 @@ class OfrepProvider(
         return if (evaluationContext !== requestContext) BulkEvaluationStatus.CONTEXT_CHANGED else status
     }
 
-    private suspend fun requestFlags(requestContext: EvaluationContext?): BulkEvaluationStatus {
+    private suspend fun requestFlags(
+        requestContext: EvaluationContext?,
+        refetch: RefetchMetadata?,
+    ): BulkEvaluationStatus {
         val context = requestContext ?: ImmutableContext()
         if (this.retryAfter != null && this.retryAfter!! > Clock.System.now()) {
             return BulkEvaluationStatus.RATE_LIMITED
@@ -282,7 +349,7 @@ class OfrepProvider(
 
         try {
             val postBulkEvaluateFlags =
-                this@OfrepProvider.ofrepApi.postBulkEvaluateFlags(context)
+                this@OfrepProvider.ofrepApi.postBulkEvaluateFlags(context, refetch)
             val ofrepEvalResp = postBulkEvaluateFlags.apiResponse
             val httpResp = postBulkEvaluateFlags.httpResponse
 
@@ -309,6 +376,9 @@ class OfrepProvider(
             val inMemoryCacheNew = ofrepEvalResp?.flags?.associateBy { it.key } ?: emptyMap()
             this.inMemoryCache = inMemoryCacheNew
             ofrepApi.etag = httpResp.headers[HttpHeaders.ETag]
+            val streams = ofrepEvalResp?.eventStreams.orEmpty()
+            inactivityDelay = streams.mapNotNull { it.inactivityDelaySec }.minOrNull()?.seconds ?: DEFAULT_INACTIVITY_DELAY
+            if (!paused) sseManager.connect(streams)
             return BulkEvaluationStatus.SUCCESS_UPDATED
         } catch (e: OfrepError.ApiTooManyRequestsError) {
             this.retryAfter = calculateRetryDate(e.response?.headers?.get("Retry-After") ?: "")
