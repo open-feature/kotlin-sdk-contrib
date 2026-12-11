@@ -379,17 +379,9 @@ class OfrepProviderTest {
 
                 // TODO: should change when we have a way to observe context changes event
                 //       check issue https://github.com/open-feature/kotlin-sdk/issues/107
-                var providerStaleEventReceived = false
                 var providerReadyEventReceived = false
 
                 launch {
-                    provider
-                        .observe()
-                        .filterIsInstance<OpenFeatureProviderEvents.ProviderStale>()
-                        .take(1)
-                        .collect {
-                            providerStaleEventReceived = true
-                        }
                     provider
                         .observe()
                         .filterIsInstance<OpenFeatureProviderEvents.ProviderReady>()
@@ -405,7 +397,6 @@ class OfrepProviderTest {
                     dispatcher = StandardTestDispatcher(testScheduler),
                 )
                 runCurrent()
-                assertTrue(providerStaleEventReceived, "ProviderStale event was not received")
                 assertTrue(providerReadyEventReceived, "ProviderReady event was not received")
             }
         }

@@ -381,6 +381,7 @@ class OfrepProviderRefreshTest {
                         OpenFeatureProviderEvents.ProviderReady::class,
                         OpenFeatureProviderEvents.ProviderStale::class,
                         OpenFeatureProviderEvents.ProviderReady::class,
+                        OpenFeatureProviderEvents.ProviderConfigurationChanged::class,
                     ),
                     events.map { it::class },
                 )
@@ -478,7 +479,13 @@ class OfrepProviderRefreshTest {
                 advanceTimeBy(POLLING + 1.milliseconds)
 
                 assertEquals("v1", provider.flag())
-                assertEquals(listOf<OpenFeatureProviderEvents>(OpenFeatureProviderEvents.ProviderReady()), events.toList())
+                assertEquals(
+                    listOf(
+                        OpenFeatureProviderEvents.ProviderReady(),
+                        OpenFeatureProviderEvents.ProviderConfigurationChanged(EventDetails(flagsChanged = setOf("flag"))),
+                    ),
+                    events.toList(),
+                )
             }
         }
 
@@ -650,5 +657,76 @@ class OfrepProviderRefreshTest {
             provider.shutdown()
 
             assertEquals(listOf("Bearer t0", "Bearer t1"), engine.requestHistory.map { it.headers[HttpHeaders.Authorization] })
+        }
+
+    @Test
+    fun `should emit only ProviderReady on a successful context change`() =
+        runTest {
+            val engine = mockEngine { respondJson(payload("v1")) }
+            withProvider(engine) { provider ->
+                val events = events(provider)
+                provider.onContextSet(CTX_A, CTX_B)
+                runCurrent()
+
+                assertEquals(listOf<OpenFeatureProviderEvents>(OpenFeatureProviderEvents.ProviderReady()), events.toList())
+            }
+        }
+
+    @Test
+    fun `should stop serving the old flags as soon as the cache key changes`() =
+        runTest {
+            val engine =
+                mockEngine { req ->
+                    val forB = req.bodyText.contains("user-b")
+                    if (forB) delay(100.milliseconds)
+                    respondJson(payload(if (forB) "for-b" else "for-a"))
+                }
+            withProvider(engine) { provider ->
+                val contextChange = backgroundScope.launch { provider.onContextSet(CTX_A, CTX_B) }
+                runCurrent()
+
+                assertFailsWith<OpenFeatureError.ProviderNotReadyError> { provider.flag() }
+                contextChange.join()
+                assertEquals("for-b", provider.flag())
+            }
+        }
+
+    @Test
+    fun `should fail a same cache key context change when nothing is cached`() =
+        runTest {
+            val engine = mockEngine { respondJson("", HttpStatusCode.InternalServerError) }
+            withProvider(engine) { provider ->
+                assertFails { provider.onContextSet(CTX_A, CTX_A_PRO) }
+
+                assertFailsWith<OpenFeatureError.ProviderNotReadyError> { provider.flag() }
+            }
+        }
+
+    @Test
+    fun `should emit ProviderReady then ProviderConfigurationChanged when a poll recovers with new flags`() =
+        runTest {
+            var calls = 0
+            val engine =
+                mockEngine {
+                    when (calls++) {
+                        0 -> respondJson(payload("v1"))
+                        1 -> respondJson("", HttpStatusCode.InternalServerError)
+                        else -> respondJson(payload("v2"))
+                    }
+                }
+            withProvider(engine) { provider ->
+                val events = events(provider)
+                advanceTimeBy(POLLING * 2 + 1.milliseconds)
+
+                assertEquals("v2", provider.flag())
+                assertEquals(
+                    listOf(
+                        OpenFeatureProviderEvents.ProviderStale(),
+                        OpenFeatureProviderEvents.ProviderReady(),
+                        OpenFeatureProviderEvents.ProviderConfigurationChanged(EventDetails(flagsChanged = setOf("flag"))),
+                    ),
+                    events.toList(),
+                )
+            }
         }
 }

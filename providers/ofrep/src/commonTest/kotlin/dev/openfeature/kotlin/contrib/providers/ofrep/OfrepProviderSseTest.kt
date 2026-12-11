@@ -7,6 +7,7 @@ import dev.openfeature.kotlin.contrib.providers.ofrep.bean.OfrepOptions
 import dev.openfeature.kotlin.sdk.ImmutableContext
 import dev.openfeature.kotlin.sdk.events.OpenFeatureProviderEvents
 import dev.openfeature.kotlin.sdk.events.OpenFeatureProviderEvents.EventDetails
+import dev.openfeature.kotlin.sdk.exceptions.OpenFeatureError
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.request.HttpRequestData
 import io.ktor.http.HttpHeaders
@@ -27,6 +28,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
@@ -187,7 +189,8 @@ class OfrepProviderSseTest {
                 advanceTimeBy(100.milliseconds)
                 assertEquals(3, engine.requestHistory.size)
                 assertEquals("v3", provider.flag())
-                assertTrue(events.last() is OpenFeatureProviderEvents.ProviderReady, "recovered after the failure")
+                assertTrue(events[events.size - 2] is OpenFeatureProviderEvents.ProviderReady, "recovered after the failure: $events")
+                assertTrue(events.last() is OpenFeatureProviderEvents.ProviderConfigurationChanged, "$events")
             }
         }
 
@@ -404,7 +407,7 @@ class OfrepProviderSseTest {
 
                 assertTrue(contextChange.isCompleted)
                 assertEquals(listOf(SSE_A), fake.calls)
-                assertEquals("v1", provider.flag())
+                assertFailsWith<OpenFeatureError.ProviderNotReadyError> { provider.flag() }
             }
         }
 
@@ -442,7 +445,8 @@ class OfrepProviderSseTest {
 
                     advanceTimeBy(31.seconds)
                     assertEquals(3, engine.requestHistory.size, "$retryAfter: retried after the window")
-                    assertTrue(events.last() is OpenFeatureProviderEvents.ProviderReady, "$retryAfter: $events")
+                    assertTrue(events[events.size - 2] is OpenFeatureProviderEvents.ProviderReady, "$retryAfter: $events")
+                    assertTrue(events.last() is OpenFeatureProviderEvents.ProviderConfigurationChanged, "$retryAfter: $events")
                 }
             }
         }

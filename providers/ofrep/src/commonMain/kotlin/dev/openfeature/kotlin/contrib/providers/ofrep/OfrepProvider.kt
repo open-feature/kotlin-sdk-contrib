@@ -250,14 +250,10 @@ class OfrepProvider internal constructor(
                 BulkEvaluationStatus.SUCCESS_NO_CHANGE ->
                     if (degraded) emitEvent(OpenFeatureProviderEvents.ProviderReady())
 
-                BulkEvaluationStatus.SUCCESS_UPDATED ->
-                    emitEvent(
-                        if (degraded) {
-                            OpenFeatureProviderEvents.ProviderReady()
-                        } else {
-                            OpenFeatureProviderEvents.ProviderConfigurationChanged(EventDetails(flagsChanged = flagsChanged))
-                        },
-                    )
+                BulkEvaluationStatus.SUCCESS_UPDATED -> {
+                    if (degraded) emitEvent(OpenFeatureProviderEvents.ProviderReady())
+                    emitEvent(OpenFeatureProviderEvents.ProviderConfigurationChanged(EventDetails(flagsChanged = flagsChanged)))
+                }
             }
         } catch (e: CancellationException) {
             // rethrow only if we were cancelled, otherwise it's a failed request
@@ -314,9 +310,9 @@ class OfrepProvider internal constructor(
     ) {
         this.evaluationContext = newContext
         ofrepApi.etag = null
-        emitEvent(OpenFeatureProviderEvents.ProviderStale())
         val sameCacheKey =
             oldContext != null && ofrepOptions.cacheKeyGenerator(oldContext) == ofrepOptions.cacheKeyGenerator(newContext)
+        if (!sameCacheKey) inMemoryCache = null
 
         val status =
             try {
@@ -342,7 +338,7 @@ class OfrepProvider internal constructor(
         e: Exception,
     ) {
         degraded = true
-        if (sameCacheKey && !e.isUnauthorized()) {
+        if (sameCacheKey && inMemoryCache != null && !e.isUnauthorized()) {
             // SDK 0.8.0 marks the provider ready once onContextSet returns, so report stale after that
             pollingScope.launch { if (!isOutdated(context)) statusFlow.emit(OpenFeatureProviderEvents.ProviderStale()) }
             return
