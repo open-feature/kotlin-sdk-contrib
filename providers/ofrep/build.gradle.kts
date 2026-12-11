@@ -59,6 +59,10 @@ kotlin {
         jvmMain.get().dependsOn(nonJsMain)
         linuxX64Main.get().dependsOn(nonJsMain)
 
+        androidMain.dependencies {
+            implementation(libs.androidx.lifecycle.process)
+        }
+
         jsMain.dependencies {
             implementation(libs.ktor.js)
         }

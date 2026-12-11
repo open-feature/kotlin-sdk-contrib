@@ -4,6 +4,7 @@ import dev.openfeature.kotlin.contrib.providers.ofrep.bean.OfrepApiRequest
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.OfrepApiResponse
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.OfrepOptions
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.PostBulkEvaluationResult
+import dev.openfeature.kotlin.contrib.providers.ofrep.bean.RefetchMetadata
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.createHttpClient
 import dev.openfeature.kotlin.contrib.providers.ofrep.error.OfrepError
 import dev.openfeature.kotlin.sdk.EvaluationContext
@@ -26,8 +27,8 @@ import kotlin.concurrent.Volatile
 internal class OfrepApi(
     private val options: OfrepOptions,
 ) {
-    private val httpClient: HttpClient = createHttpClient(options)
-    private var parsedEndpoint: Url =
+    internal val httpClient: HttpClient = createHttpClient(options)
+    internal val parsedEndpoint: Url =
         parseUrl(options.endpoint) ?: throw OfrepError.InvalidOptionsError("invalid endpoint configuration: ${options.endpoint}")
 
     // set by the caller once a response is accepted, so a dropped response can't leave its etag behind
@@ -36,16 +37,26 @@ internal class OfrepApi(
 
     /**
      * Call the OFREP API to evaluate in bulk the flags for the given context.
+     *
+     * @param refetch sse metadata, sent as `flagConfigEtag` / `flagConfigLastModified` query params
      */
-    internal suspend fun postBulkEvaluateFlags(context: EvaluationContext?): PostBulkEvaluationResult {
+    internal suspend fun postBulkEvaluateFlags(
+        context: EvaluationContext?,
+        refetch: RefetchMetadata? = null,
+    ): PostBulkEvaluationResult {
         val nonNullContext =
             context ?: throw OpenFeatureError.InvalidContextError("EvaluationContext is null")
         validateContext(nonNullContext)
 
+        val extraHeaders = options.headersFactory?.invoke().orEmpty()
         val response =
             httpClient.post(parsedEndpoint) {
                 url {
                     appendPathSegments("ofrep", "v1", "evaluate", "flags")
+                    refetch?.flagConfigEtag?.takeIf { it.isNotEmpty() }?.let { parameters.append("flagConfigEtag", it) }
+                    refetch?.flagConfigLastModified?.takeIf { it.isNotEmpty() }?.let {
+                        parameters.append("flagConfigLastModified", it)
+                    }
                 }
                 timeout { requestTimeoutMillis = options.timeout.inWholeMilliseconds }
                 contentType(ContentType.Application.Json)
@@ -53,6 +64,7 @@ internal class OfrepApi(
                     options.headers.forEach {
                         append(it.key, it.value)
                     }
+                    extraHeaders.forEach { (name, value) -> set(name, value) }
                     etag?.let {
                         append(HttpHeaders.IfNoneMatch, it)
                     }
@@ -72,7 +84,6 @@ internal class OfrepApi(
                 } catch (e: JsonConvertException) {
                     throw OfrepError.UnmarshallError(e)
                 } catch (e: Exception) {
-                    println(e)
                     throw OfrepError.UnexpectedResponseError(response)
                 }
             }

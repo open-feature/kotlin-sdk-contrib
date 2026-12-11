@@ -2,6 +2,7 @@
 
 package dev.openfeature.kotlin.contrib.providers.ofrep.bean
 
+import dev.openfeature.kotlin.contrib.providers.ofrep.serialization.ErrorCodeSerializer
 import dev.openfeature.kotlin.contrib.providers.ofrep.serialization.EvaluationMetadataSerializer
 import dev.openfeature.kotlin.contrib.providers.ofrep.serialization.ValueSerializer
 import dev.openfeature.kotlin.sdk.EvaluationMetadata
@@ -10,14 +11,44 @@ import dev.openfeature.kotlin.sdk.Value
 import dev.openfeature.kotlin.sdk.exceptions.ErrorCode
 import dev.openfeature.kotlin.sdk.exceptions.OpenFeatureError
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.time.ExperimentalTime
 import kotlin.time.Instant
 
 @Serializable
 internal data class OfrepApiResponse(
     val flags: List<FlagDto>? = null,
+    @Serializable(with = ErrorCodeSerializer::class)
     val errorCode: ErrorCode? = null,
     val errorDetails: String? = null,
+    val eventStreams: List<EventStream>? = null,
+)
+
+@Serializable
+internal data class EventStream(
+    val type: String,
+    val url: String? = null,
+    val endpoint: EventStreamEndpoint? = null,
+    val inactivityDelaySec: Int? = null,
+)
+
+@Serializable
+internal data class EventStreamEndpoint(
+    val requestUri: String,
+    val origin: String? = null,
+)
+
+/** [lastModified] is unix seconds or an ISO 8601 string */
+@Serializable
+internal data class SseEvent(
+    val type: String,
+    val etag: String? = null,
+    val lastModified: JsonPrimitive? = null,
+)
+
+internal data class RefetchMetadata(
+    val flagConfigEtag: String?,
+    val flagConfigLastModified: String?,
 )
 
 @Serializable
@@ -27,6 +58,7 @@ internal data class FlagDto(
     val key: String,
     val reason: String? = null,
     val variant: String? = null,
+    @Serializable(with = ErrorCodeSerializer::class)
     val errorCode: ErrorCode? = null,
     val errorDetails: String? = null,
     @Serializable(with = EvaluationMetadataSerializer::class)
