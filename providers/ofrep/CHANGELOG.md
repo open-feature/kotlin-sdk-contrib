@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/open-feature/kotlin-sdk-contrib/compare/dev.openfeature.kotlin.contrib.providers.ofrep-v0.2.0...dev.openfeature.kotlin.contrib.providers.ofrep-v0.2.1) (2026-12-14)
+
+
+### 🧹 Chore
+
+* **deps:** update docker.io/gofeatureflag/go-feature-flag docker tag to v1.59 ([#18](https://github.com/open-feature/kotlin-sdk-contrib/issues/18)) ([e83ba60](https://github.com/open-feature/kotlin-sdk-contrib/commit/e83ba6018f91f8095a0ad84c3ed630eb376cb813))
+
 ## [0.2.0](https://github.com/open-feature/kotlin-sdk-contrib/compare/dev.openfeature.kotlin.contrib.providers.ofrep-v0.1.0...dev.openfeature.kotlin.contrib.providers.ofrep-v0.2.0) (2026-12-14)
 
 
