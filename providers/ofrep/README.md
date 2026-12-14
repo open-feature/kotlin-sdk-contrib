@@ -17,9 +17,11 @@ This provider is designed to use the [OpenFeature Remote Evaluation Protocol (OF
 
 ## Installation
 
+<!-- x-release-please-start-version -->
 ```kotlin
 implementation("dev.openfeature.kotlin.contrib.providers:ofrep:0.1.0")
 ```
+<!-- x-release-please-end -->
 
 ## Usage
 

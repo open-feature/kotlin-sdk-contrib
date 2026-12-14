@@ -1,0 +1,43 @@
+{
+  "bootstrap-sha": "e639b640ed648516abe319deb870552014bbd409",
+  "signoff": "OpenFeature Bot <109696520+openfeaturebot@users.noreply.github.com>",
+  "separate-pull-requests": true,
+  "packages": {
+    "providers/env-var": {
+      "package-name": "dev.openfeature.kotlin.contrib.providers.env-var",
+      "release-type": "simple",
+      "bump-minor-pre-major": true,
+      "bump-patch-for-minor-pre-major": true,
+      "versioning": "default",
+      "extra-files": [
+        "gradle.properties"
+      ]
+    },
+    "providers/ofrep": {
+      "package-name": "dev.openfeature.kotlin.contrib.providers.ofrep",
+      "release-type": "simple",
+      "bump-minor-pre-major": true,
+      "bump-patch-for-minor-pre-major": true,
+      "versioning": "default",
+      "extra-files": [
+        "gradle.properties",
+        "README.md"
+      ]
+    }
+  },
+  "changelog-sections": [
+    { "type": "fix", "section": "🐛 Bug Fixes" },
+    { "type": "feat", "section": "✨ New Features" },
+    { "type": "chore", "section": "🧹 Chore" },
+    { "type": "docs", "section": "📚 Documentation" },
+    { "type": "perf", "section": "🚀 Performance" },
+    { "type": "build", "hidden": true, "section": "🛠️ Build" },
+    { "type": "deps", "section": "📦 Dependencies" },
+    { "type": "ci", "hidden": true, "section": "🚦 CI" },
+    { "type": "refactor", "section": "🔄 Refactoring" },
+    { "type": "revert", "section": "🔙 Reverts" },
+    { "type": "style", "hidden": true, "section": "🎨 Styling" },
+    { "type": "test", "hidden": true, "section": "🧪 Tests" }
+  ],
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json"
+}
