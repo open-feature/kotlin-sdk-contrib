@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.2](https://github.com/open-feature/kotlin-sdk-contrib/compare/dev.openfeature.kotlin.contrib.providers.ofrep-v0.2.1...dev.openfeature.kotlin.contrib.providers.ofrep-v0.2.2) (2026-12-14)
+
+
+### 🐛 Bug Fixes
+
+* **ofrep:** add POM name and description for Maven Central ([#50](https://github.com/open-feature/kotlin-sdk-contrib/issues/50)) ([4ff698e](https://github.com/open-feature/kotlin-sdk-contrib/commit/4ff698ea61f4caa9a95bac38f57b35b57679cce4))
+
 ## [0.2.1](https://github.com/open-feature/kotlin-sdk-contrib/compare/dev.openfeature.kotlin.contrib.providers.ofrep-v0.2.0...dev.openfeature.kotlin.contrib.providers.ofrep-v0.2.1) (2026-12-14)
 
 
