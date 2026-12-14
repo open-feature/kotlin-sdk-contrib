@@ -109,3 +109,12 @@ tasks.withType(KotlinTest::class) {
     dependsOn(tasks.named("composeUp"))
     finalizedBy(tasks.named("composeDown"))
 }
+
+mavenPublishing {
+    pom {
+        name.set("OpenFeature OFREP Kotlin Provider")
+        description.set(
+            "The OFREP provider evaluates feature flags with the OpenFeature Remote Evaluation Protocol.",
+        )
+    }
+}
