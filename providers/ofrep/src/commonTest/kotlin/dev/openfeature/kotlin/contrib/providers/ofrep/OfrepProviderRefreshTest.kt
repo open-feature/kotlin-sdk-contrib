@@ -4,7 +4,9 @@ package dev.openfeature.kotlin.contrib.providers.ofrep
 
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.OfrepOptions
 import dev.openfeature.kotlin.sdk.ImmutableContext
+import dev.openfeature.kotlin.sdk.Value
 import dev.openfeature.kotlin.sdk.events.OpenFeatureProviderEvents
+import dev.openfeature.kotlin.sdk.events.OpenFeatureProviderEvents.EventDetails
 import dev.openfeature.kotlin.sdk.exceptions.ErrorCode
 import dev.openfeature.kotlin.sdk.exceptions.OpenFeatureError
 import io.ktor.client.engine.mock.MockEngine
@@ -37,6 +39,7 @@ import kotlin.time.Duration.Companion.minutes
 private val POLLING = 10.minutes
 private val CTX_A = ImmutableContext(targetingKey = "user-a")
 private val CTX_B = ImmutableContext(targetingKey = "user-b")
+private val CTX_A_PRO = ImmutableContext(targetingKey = "user-a", attributes = mapOf("plan" to Value.String("pro")))
 
 private fun payload(value: String) = """{"flags":[{"key":"flag","value":"$value","reason":"STATIC"}]}"""
 
@@ -378,6 +381,7 @@ class OfrepProviderRefreshTest {
                         OpenFeatureProviderEvents.ProviderReady::class,
                         OpenFeatureProviderEvents.ProviderStale::class,
                         OpenFeatureProviderEvents.ProviderReady::class,
+                        OpenFeatureProviderEvents.ProviderConfigurationChanged::class,
                     ),
                     events.map { it::class },
                 )
@@ -423,7 +427,10 @@ class OfrepProviderRefreshTest {
                 val events = events(provider)
                 advanceTimeBy(POLLING + 1.milliseconds)
                 assertEquals("v2", provider.flag())
-                assertEquals(listOf(OpenFeatureProviderEvents.ProviderConfigurationChanged()), events.toList())
+                assertEquals(
+                    listOf(OpenFeatureProviderEvents.ProviderConfigurationChanged(EventDetails(flagsChanged = setOf("flag")))),
+                    events.toList(),
+                )
             }
         }
 
@@ -472,7 +479,254 @@ class OfrepProviderRefreshTest {
                 advanceTimeBy(POLLING + 1.milliseconds)
 
                 assertEquals("v1", provider.flag())
+                assertEquals(
+                    listOf(
+                        OpenFeatureProviderEvents.ProviderReady(),
+                        OpenFeatureProviderEvents.ProviderConfigurationChanged(EventDetails(flagsChanged = setOf("flag"))),
+                    ),
+                    events.toList(),
+                )
+            }
+        }
+
+    @Test
+    fun `should not poll by default`() =
+        runTest {
+            val engine = mockEngine { respondJson(payload("v1")) }
+            val provider =
+                OfrepProvider(
+                    OfrepOptions(
+                        endpoint = FAKE_ENDPOINT,
+                        httpClientEngine = engine,
+                        pollingDispatcher = StandardTestDispatcher(testScheduler),
+                    ),
+                )
+            provider.initialize(CTX_A)
+            advanceTimeBy(1.hours)
+            provider.shutdown()
+
+            assertEquals(1, engine.requestHistory.size)
+        }
+
+    @Test
+    fun `should run one polling loop after initializing twice`() =
+        runTest {
+            val engine = mockEngine { respondJson(payload("v1")) }
+            withProvider(engine) { provider ->
+                provider.initialize(CTX_A)
+                advanceTimeBy(POLLING + 1.milliseconds)
+
+                assertEquals(3, engine.requestHistory.size)
+            }
+        }
+
+    @Test
+    fun `should keep the cache when a 200 response has no flags`() =
+        runTest {
+            var i = 0
+            val engine = mockEngine { respondJson(if (i++ == 0) payload("v1") else "{}") }
+            withProvider(engine) { provider ->
+                val events = events(provider)
+                advanceTimeBy(POLLING + 1.milliseconds)
+
+                assertEquals("v1", provider.flag())
+                assertEquals(listOf<OpenFeatureProviderEvents>(OpenFeatureProviderEvents.ProviderStale()), events.toList())
+            }
+        }
+
+    @Test
+    fun `should read an unknown flag error code as a general error`() =
+        runTest {
+            val engine =
+                mockEngine {
+                    respondJson("""{"flags":[{"key":"flag","value":"v1"},{"key":"broken","errorCode":"BRAND_NEW_CODE"}]}""")
+                }
+            withProvider(engine) { provider ->
+                assertEquals("v1", provider.flag())
+                assertFailsWith<OpenFeatureError.GeneralError> { provider.getStringEvaluation("broken", "d", null) }
+            }
+        }
+
+    @Test
+    fun `should keep serving flags as stale when a context change with the same cache key fails`() =
+        runTest {
+            val engine =
+                mockEngine { req ->
+                    if (req.bodyText.contains("pro")) {
+                        respondJson("{}", status = HttpStatusCode.TooManyRequests)
+                    } else {
+                        respondJson(payload("for-a"))
+                    }
+                }
+            withProvider(engine) { provider ->
+                val events = events(provider)
+                provider.onContextSet(CTX_A, CTX_A_PRO)
+                runCurrent()
+
+                assertEquals("for-a", provider.flag())
+                assertTrue(events.last() is OpenFeatureProviderEvents.ProviderStale, "events: $events")
+            }
+        }
+
+    @Test
+    fun `should clear flags when a same targeting key context change fails with 401`() =
+        runTest {
+            val engine =
+                mockEngine { req ->
+                    if (req.bodyText.contains("pro")) {
+                        respondJson("{}", status = HttpStatusCode.Unauthorized)
+                    } else {
+                        respondJson(payload("for-a"))
+                    }
+                }
+            withProvider(engine) { provider ->
+                assertFails { provider.onContextSet(CTX_A, CTX_A_PRO) }
+
+                assertFailsWith<OpenFeatureError.ProviderNotReadyError> { provider.flag() }
+            }
+        }
+
+    @Test
+    fun `should clear flags on a failed context change when a custom cache key includes the context`() =
+        runTest {
+            val engine =
+                mockEngine { req ->
+                    if (req.bodyText.contains("pro")) {
+                        respondJson("{}", status = HttpStatusCode.InternalServerError)
+                    } else {
+                        respondJson(payload("for-a"))
+                    }
+                }
+            val provider =
+                OfrepProvider(
+                    OfrepOptions(
+                        endpoint = FAKE_ENDPOINT,
+                        httpClientEngine = engine,
+                        pollingDispatcher = StandardTestDispatcher(testScheduler),
+                        cacheKeyGenerator = { it.asMap().toString() + it.getTargetingKey() },
+                    ),
+                )
+            provider.initialize(CTX_A)
+            assertFails { provider.onContextSet(CTX_A, CTX_A_PRO) }
+            provider.shutdown()
+
+            assertFailsWith<OpenFeatureError.ProviderNotReadyError> { provider.flag() }
+        }
+
+    @Test
+    fun `should list added removed and changed flags in configuration changed`() =
+        runTest {
+            var i = 0
+            val engine =
+                mockEngine {
+                    respondJson(
+                        if (i++ == 0) {
+                            """{"flags":[{"key":"same","value":"x"},{"key":"changed","value":"v1"},{"key":"removed","value":"r"}]}"""
+                        } else {
+                            """{"flags":[{"key":"same","value":"x"},{"key":"changed","value":"v2"},{"key":"added","value":"a"}]}"""
+                        },
+                    )
+                }
+            withProvider(engine) { provider ->
+                val events = events(provider)
+                advanceTimeBy(POLLING + 1.milliseconds)
+
+                val event = events.single() as OpenFeatureProviderEvents.ProviderConfigurationChanged
+                assertEquals(setOf("changed", "removed", "added"), event.eventDetails?.flagsChanged)
+            }
+        }
+
+    @Test
+    fun `should resolve headers from the factory for every request`() =
+        runTest {
+            var token = 0
+            val engine = mockEngine { respondJson(payload("v1")) }
+            val provider =
+                OfrepProvider(
+                    OfrepOptions(
+                        endpoint = FAKE_ENDPOINT,
+                        httpClientEngine = engine,
+                        pollingInterval = POLLING,
+                        pollingDispatcher = StandardTestDispatcher(testScheduler),
+                        headers = mapOf("Authorization" to "static"),
+                        headersFactory = { mapOf("Authorization" to "Bearer t${token++}") },
+                    ),
+                )
+            provider.initialize(CTX_A)
+            advanceTimeBy(POLLING + 1.milliseconds)
+            provider.shutdown()
+
+            assertEquals(listOf("Bearer t0", "Bearer t1"), engine.requestHistory.map { it.headers[HttpHeaders.Authorization] })
+        }
+
+    @Test
+    fun `should emit only ProviderReady on a successful context change`() =
+        runTest {
+            val engine = mockEngine { respondJson(payload("v1")) }
+            withProvider(engine) { provider ->
+                val events = events(provider)
+                provider.onContextSet(CTX_A, CTX_B)
+                runCurrent()
+
                 assertEquals(listOf<OpenFeatureProviderEvents>(OpenFeatureProviderEvents.ProviderReady()), events.toList())
+            }
+        }
+
+    @Test
+    fun `should stop serving the old flags as soon as the cache key changes`() =
+        runTest {
+            val engine =
+                mockEngine { req ->
+                    val forB = req.bodyText.contains("user-b")
+                    if (forB) delay(100.milliseconds)
+                    respondJson(payload(if (forB) "for-b" else "for-a"))
+                }
+            withProvider(engine) { provider ->
+                val contextChange = backgroundScope.launch { provider.onContextSet(CTX_A, CTX_B) }
+                runCurrent()
+
+                assertFailsWith<OpenFeatureError.ProviderNotReadyError> { provider.flag() }
+                contextChange.join()
+                assertEquals("for-b", provider.flag())
+            }
+        }
+
+    @Test
+    fun `should fail a same cache key context change when nothing is cached`() =
+        runTest {
+            val engine = mockEngine { respondJson("", HttpStatusCode.InternalServerError) }
+            withProvider(engine) { provider ->
+                assertFails { provider.onContextSet(CTX_A, CTX_A_PRO) }
+
+                assertFailsWith<OpenFeatureError.ProviderNotReadyError> { provider.flag() }
+            }
+        }
+
+    @Test
+    fun `should emit ProviderReady then ProviderConfigurationChanged when a poll recovers with new flags`() =
+        runTest {
+            var calls = 0
+            val engine =
+                mockEngine {
+                    when (calls++) {
+                        0 -> respondJson(payload("v1"))
+                        1 -> respondJson("", HttpStatusCode.InternalServerError)
+                        else -> respondJson(payload("v2"))
+                    }
+                }
+            withProvider(engine) { provider ->
+                val events = events(provider)
+                advanceTimeBy(POLLING * 2 + 1.milliseconds)
+
+                assertEquals("v2", provider.flag())
+                assertEquals(
+                    listOf(
+                        OpenFeatureProviderEvents.ProviderStale(),
+                        OpenFeatureProviderEvents.ProviderReady(),
+                        OpenFeatureProviderEvents.ProviderConfigurationChanged(EventDetails(flagsChanged = setOf("flag"))),
+                    ),
+                    events.toList(),
+                )
             }
         }
 }
