@@ -33,6 +33,16 @@ val provider = OfrepProvider(options)
 OpenFeatureAPI.setProviderAndWait(provider)
 ```
 
+### Flag set metadata
+
+The top-level `metadata` of the bulk evaluation response is available as `provider.flagSetMetadata`.
+It is `EvaluationMetadata.EMPTY` until the first successful response, and it is cleared when a context change clears the cached flags.
+Only string, number and boolean values are kept.
+
+```kotlin
+val version = provider.flagSetMetadata.getString("version")
+```
+
 ## Real-time updates (SSE)
 
 When the bulk evaluation response contains `eventStreams` ([OFREP ADR-0008](https://github.com/open-feature/protocol/blob/main/service/adrs/0008-sse-for-bulk-evaluation-changes.md)),

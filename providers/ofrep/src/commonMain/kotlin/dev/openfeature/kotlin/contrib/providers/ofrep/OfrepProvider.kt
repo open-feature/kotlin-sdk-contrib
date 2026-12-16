@@ -5,11 +5,13 @@ import dev.openfeature.kotlin.contrib.providers.ofrep.bean.FlagDto
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.OfrepOptions
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.OfrepProviderMetadata
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.RefetchMetadata
+import dev.openfeature.kotlin.contrib.providers.ofrep.bean.toEvaluationMetadata
 import dev.openfeature.kotlin.contrib.providers.ofrep.bean.toProviderEvaluation
 import dev.openfeature.kotlin.contrib.providers.ofrep.controller.OfrepApi
 import dev.openfeature.kotlin.contrib.providers.ofrep.enum.BulkEvaluationStatus
 import dev.openfeature.kotlin.contrib.providers.ofrep.error.OfrepError
 import dev.openfeature.kotlin.sdk.EvaluationContext
+import dev.openfeature.kotlin.sdk.EvaluationMetadata
 import dev.openfeature.kotlin.sdk.FeatureProvider
 import dev.openfeature.kotlin.sdk.Hook
 import dev.openfeature.kotlin.sdk.ImmutableContext
@@ -34,6 +36,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonObject
 import kotlin.concurrent.Volatile
 import kotlin.time.Clock
 import kotlin.time.Duration
@@ -46,6 +49,11 @@ import kotlin.time.TimeSource
 
 private val SSE_DEBOUNCE = 50.milliseconds
 private val DEFAULT_INACTIVITY_DELAY = 120.seconds
+
+private class FlagCache(
+    val flags: Map<String, FlagDto>,
+    val metadata: EvaluationMetadata,
+)
 
 @OptIn(ExperimentalTime::class)
 class OfrepProvider internal constructor(
@@ -73,8 +81,13 @@ class OfrepProvider internal constructor(
     @Volatile
     private var evaluationContext: EvaluationContext? = null
 
+    // flags and flag set metadata are replaced together, so they always come from the same response
     @Volatile
-    private var inMemoryCache: Map<String, FlagDto>? = null
+    private var inMemoryCache: FlagCache? = null
+
+    /** top-level `metadata` of the last accepted bulk response, EMPTY until then and after the cache is cleared */
+    val flagSetMetadata: EvaluationMetadata
+        get() = inMemoryCache?.metadata ?: EvaluationMetadata.EMPTY
 
     // keys added, removed or changed by the last accepted 200 response
     @Volatile
@@ -359,7 +372,7 @@ class OfrepProvider internal constructor(
         key: String,
         defaultValue: T,
     ): ProviderEvaluation<T> {
-        val cache = inMemoryCache ?: throw OpenFeatureError.ProviderNotReadyError()
+        val cache = inMemoryCache?.flags ?: throw OpenFeatureError.ProviderNotReadyError()
         val flag = cache[key] ?: throw OpenFeatureError.FlagNotFoundError(key)
 
         if (flag.isError()) {
@@ -430,9 +443,9 @@ class OfrepProvider internal constructor(
             }
             val flags = ofrepEvalResp?.flags ?: throw OpenFeatureError.GeneralError("No flags in OFREP bulk evaluation response")
             val inMemoryCacheNew = flags.associateBy { it.key }
-            val old = inMemoryCache.orEmpty()
+            val old = inMemoryCache?.flags.orEmpty()
             flagsChanged = (old.keys + inMemoryCacheNew.keys).filterTo(mutableSetOf()) { old[it] != inMemoryCacheNew[it] }
-            this.inMemoryCache = inMemoryCacheNew
+            this.inMemoryCache = FlagCache(inMemoryCacheNew, (ofrepEvalResp?.metadata as? JsonObject).toEvaluationMetadata())
             ofrepApi.etag = httpResp.headers[HttpHeaders.ETag]
             val streams = ofrepEvalResp?.eventStreams.orEmpty()
             inactivityDelay = streams.mapNotNull { it.inactivityDelaySec }.minOrNull()?.seconds ?: DEFAULT_INACTIVITY_DELAY

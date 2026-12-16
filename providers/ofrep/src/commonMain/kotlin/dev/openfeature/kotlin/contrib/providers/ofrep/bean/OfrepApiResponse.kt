@@ -11,7 +11,15 @@ import dev.openfeature.kotlin.sdk.Value
 import dev.openfeature.kotlin.sdk.exceptions.ErrorCode
 import dev.openfeature.kotlin.sdk.exceptions.OpenFeatureError
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.double
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.intOrNull
 import kotlin.time.ExperimentalTime
 import kotlin.time.Instant
 
@@ -22,7 +30,24 @@ internal data class OfrepApiResponse(
     val errorCode: ErrorCode? = null,
     val errorDetails: String? = null,
     val eventStreams: List<EventStream>? = null,
+    val metadata: JsonElement? = null,
 )
+
+// OFREP metadata values are strings, numbers or booleans, anything else is dropped
+internal fun JsonObject?.toEvaluationMetadata(): EvaluationMetadata {
+    if (isNullOrEmpty()) return EvaluationMetadata.EMPTY
+    val builder = EvaluationMetadata.builder()
+    forEach { (key, element) ->
+        val primitive = element as? JsonPrimitive ?: return@forEach
+        when {
+            primitive.isString -> builder.putString(key, primitive.content)
+            primitive.booleanOrNull != null -> builder.putBoolean(key, primitive.boolean)
+            primitive.intOrNull != null -> builder.putInt(key, primitive.int)
+            primitive.doubleOrNull != null -> builder.putDouble(key, primitive.double)
+        }
+    }
+    return builder.build()
+}
 
 @Serializable
 internal data class EventStream(
